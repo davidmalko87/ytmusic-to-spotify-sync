@@ -337,6 +337,15 @@ def test_locked_likes_csv_leaves_new_likes_for_the_next_run(likes: FakeLikes,
     assert sorted(likes_rows()) == ["vid00000001", "vid00000002", "vid00000003"]
 
 
+def test_locked_likes_csv_is_not_reported_as_updated(likes: FakeLikes, monkeypatch,
+                                                     capsys) -> None:
+    lock_likes_csv(monkeypatch)
+    with pytest.raises(SystemExit):
+        sync_likes()
+    out = capsys.readouterr().out
+    assert "likes_enriched.csv is open in another program" in out and "CSV updated" not in out
+
+
 def test_relike_after_an_unsave_with_the_csv_locked_is_saved_again(likes: FakeLikes,
                                                                     monkeypatch) -> None:
     sync_likes()
@@ -442,3 +451,70 @@ def test_recovered_0_7_like_with_a_playlist_match_is_saved(likes: FakeLikes) -> 
     write_enriched_csv([playlist_row])
     sync_likes()
     assert "vid00000002" in likes.saved
+
+
+# -- issue #29: the rows of a save Spotify refused ---------------------------------
+
+def fuzzy_match(sp: object, track: Track) -> MatchResult:
+    """A low-confidence match with the Spotify data a real search returns."""
+    return MatchResult(source_track=track, spotify_uri=f"spotify:track:{track.track_id}",
+                       spotify_url=f"https://open.spotify.com/track/{track.track_id}",
+                       spotify_duration_ms=201000, isrc="USABC1234567",
+                       album_release_date="2020-01-01", method="relaxed", confidence=0.62)
+
+
+def test_refused_save_keeps_the_match_data_and_is_not_marked_synced(
+        likes: FakeLikes, monkeypatch) -> None:
+    monkeypatch.setattr(cli, "match_track", fuzzy_match)
+    likes.refuse_save = {"vid00000003"}
+    with pytest.raises(SystemExit):
+        sync_likes()
+    rows = likes_rows()
+    assert rows["vid00000001"].first_synced and rows["vid00000001"].last_synced
+    assert (rows["vid00000003"].first_synced, rows["vid00000003"].last_synced) == ("", "")
+
+    likes.refuse_save = set()
+    sync_likes()
+    row = likes_rows()["vid00000003"]
+    assert "vid00000003" in likes.saved
+    assert (row.match_method, row.match_confidence) == ("relaxed", 0.62)
+    assert (row.isrc, row.spotify_duration_ms) == ("USABC1234567", 201000)
+    assert row.spotify_url.endswith("vid00000003") and row.album_release_date == "2020-01-01"
+    assert row.first_synced and row.last_synced  # stamped by the run that saved it
+
+
+def test_refused_resave_keeps_the_dates_of_the_earlier_save(likes: FakeLikes) -> None:
+    sync_likes()
+    before = likes_rows()["vid00000001"]
+    assert before.first_synced
+    # A new YT Music login resets the snapshot, so every like is saved once more
+    (cfg.LIKES_SNAPSHOTS_DIR / "latest.json").unlink()
+    likes.refuse_save = {"vid00000001"}
+    with pytest.raises(SystemExit):
+        sync_likes()
+    assert likes_rows()["vid00000001"] == before
+
+
+def test_like_matched_by_the_playlist_sync_takes_over_its_spotify_data(
+        likes: FakeLikes) -> None:
+    playlist_row = like(1)
+    playlist_row.spotify_uri, playlist_row.match_attempted = "spotify:track:P1", True
+    playlist_row.spotify_url = "https://open.spotify.com/track/P1"
+    playlist_row.isrc, playlist_row.spotify_duration_ms = "USABC1234567", 201000
+    write_enriched_csv([playlist_row])
+    sync_likes()
+    row = likes_rows()["vid00000001"]
+    assert (row.match_method, row.match_confidence) == ("reused_from_playlist", 1.0)
+    assert (row.spotify_url, row.isrc, row.spotify_duration_ms) == (
+        "https://open.spotify.com/track/P1", "USABC1234567", 201000)
+    assert row.last_synced and "vid00000001" not in likes.searched
+
+
+# -- likes keep the order YT Music lists them in ------------------------------------
+
+def test_new_likes_are_saved_in_youtube_order(likes: FakeLikes) -> None:
+    sync_likes()
+    likes.saved = []
+    likes.yt = [like(n) for n in range(100, 150)] + likes.yt  # 50 newer likes on top
+    sync_likes()
+    assert likes.saved == [f"vid{n:08d}" for n in range(100, 150)]

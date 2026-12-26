@@ -9,6 +9,7 @@ urlopen is replaced by a fake, so no request leaves the machine.
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import urllib.error
@@ -17,6 +18,7 @@ from collections.abc import Callable
 
 import pytest
 
+from playlist_sync import __version__
 from playlist_sync import lastfm_client as lf
 
 
@@ -28,8 +30,9 @@ def _json(payload: dict) -> FakeResponse:
     return FakeResponse(json.dumps(payload).encode("utf-8"))
 
 
-def _http_error(code: int, body: bytes) -> urllib.error.HTTPError:
-    return urllib.error.HTTPError(lf.LASTFM_BASE_URL, code, "error", {}, io.BytesIO(body))
+def _http_error(code: int, body: bytes, headers: dict | None = None) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(lf.LASTFM_BASE_URL, code, "error", headers or {},
+                                  io.BytesIO(body))
 
 
 @pytest.fixture
@@ -144,6 +147,7 @@ def test_api_and_reply_errors_raise(fake_urlopen, handler) -> None:
     pytest.param(_http_error(403, b'{"error": 10, "message": "Invalid API key"}'), id="bad-key"),
     pytest.param(urllib.error.URLError("timed out"), id="network"),
     pytest.param(TimeoutError("read timed out"), id="timeout"),
+    pytest.param(http.client.IncompleteRead(b"{"), id="cut-short"),
 ])
 def test_transport_errors_raise(fake_urlopen, error: Exception) -> None:
     def handler(url: str) -> FakeResponse:
@@ -208,3 +212,105 @@ def test_batch_stops_after_consecutive_failures_only(fake_urlopen, monkeypatch) 
 
     assert len(urls) == 8
     assert set(results) == {f"missing{i}" for i in range(5)}
+
+
+# ── rate limits, odd replies, stop messages ──────────────────────────
+
+
+RATE_LIMITED = {"error": 29, "message": "Rate Limit Exceeded"}
+
+
+@pytest.fixture
+def slept(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Record the waits instead of sleeping."""
+    waits: list[float] = []
+    monkeypatch.setattr(lf.time, "sleep", waits.append)
+    return waits
+
+
+@pytest.mark.parametrize(("refusal", "wait"), [
+    pytest.param(lambda: _json(RATE_LIMITED), 5.0, id="error-29"),
+    pytest.param(lambda: _http_error(429, b"slow down"), 5.0, id="http-429"),
+    pytest.param(lambda: _http_error(429, b"", {"Retry-After": "7"}), 7.0, id="retry-after"),
+    pytest.param(lambda: _http_error(429, json.dumps(RATE_LIMITED).encode(),
+                                     {"Retry-After": "7"}), 7.0, id="retry-after-and-29"),
+])
+def test_rate_limit_is_waited_out(fake_urlopen, monkeypatch, slept, refusal, wait) -> None:
+    answers = [refusal(), _json(ARTIST_REPLY)]
+
+    def handler(url: str) -> FakeResponse:
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    fake_urlopen(handler)
+    monkeypatch.setattr(lf, "LASTFM_DELAY_SEC", 0.25)  # the fixture set it to 0
+    assert lf.get_artist_info("KEY", "Sultan + Shepard")["tags"] == ["House"]
+    assert slept == [0.25, wait, 0.25]
+
+
+def test_lasting_rate_limit_stops_the_batch_without_blaming_the_key(
+        fake_urlopen, slept, caplog: pytest.LogCaptureFixture) -> None:
+    urls = fake_urlopen(lambda url: _json(RATE_LIMITED))
+    assert lf.get_artists_info_batch("KEY", [f"Artist {n}" for n in range(200)]) == {}
+    assert len(urls) == 4  # the first lookup and its three retries, not 50 lookups
+    assert "Rate Limit Exceeded" in caplog.text and "API key" not in caplog.text
+
+
+def test_long_retry_after_is_not_waited_out(fake_urlopen, slept) -> None:
+    def handler(url: str) -> FakeResponse:
+        raise _http_error(429, b"", {"Retry-After": "3600"})
+
+    urls = fake_urlopen(handler)
+    assert lf.get_tracks_info_batch("KEY", [("A", "1"), ("A", "2")]) == {}
+    assert len(urls) == 1 and max(slept) == 0
+
+
+@pytest.mark.parametrize(("reply", "names_key"), [
+    ({"error": 10, "message": "Invalid API key"}, True),
+    ({"error": 26, "message": "Suspended API key"}, True),
+    ({"error": 11, "message": "Service Offline"}, False),
+])
+def test_stop_message_names_the_error_and_the_key_only_when_it_is_the_key(
+        fake_urlopen, monkeypatch, caplog, reply: dict, names_key: bool) -> None:
+    monkeypatch.setattr(lf, "MAX_CONSECUTIVE_FAILURES", 3)
+    fake_urlopen(lambda url: _json(reply))
+    lf.get_tracks_info_batch("KEY", [("A", str(n)) for n in range(9)])
+    (message,) = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert reply["message"] in message
+    assert ("Check your Last.fm API key" in message) is names_key
+
+
+@pytest.mark.parametrize(("tags", "expected"), [
+    ("", []), (None, []), ({"tag": ""}, []), ({"tag": {"name": "rock"}}, ["rock"]),
+    ({"tag": [{"name": "rock"}, {"name": ""}, "x"]}, ["rock"]),
+])
+def test_odd_tag_lists_are_read_not_crashed_on(fake_urlopen, tags: object,
+                                               expected: list[str]) -> None:
+    fake_urlopen(lambda url: _json({"track": {"playcount": "1", "toptags": tags},
+                                    "artist": {"name": "A", "tags": tags}}))
+    assert lf.get_track_info("KEY", "A", "B")["tags"] == expected
+    assert lf.get_artist_info("KEY", "A")["tags"] == expected
+
+
+def test_unexpected_reply_shape_is_a_failed_request(fake_urlopen) -> None:
+    fake_urlopen(lambda url: _json({"track": "x", "artist": ["x"]}))
+    with pytest.raises(lf.LastfmRequestError):
+        lf.get_track_info("KEY", "A", "B")
+    with pytest.raises(lf.LastfmRequestError):
+        lf.get_artist_info("KEY", "A")
+
+
+def test_every_request_names_the_released_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    agents: list[str] = []
+
+    def fake(req, timeout: float = 0) -> FakeResponse:
+        agents.append(req.get_header("User-agent"))
+        return _json(ARTIST_REPLY)
+
+    monkeypatch.setattr(lf, "LASTFM_DELAY_SEC", 0)
+    monkeypatch.setattr(lf.urllib.request, "urlopen", fake)
+    lf.check_api_key("KEY")
+    lf.get_artist_info("KEY", "A")
+    assert agents == [f"YTMusicSync/{__version__}"] * 2

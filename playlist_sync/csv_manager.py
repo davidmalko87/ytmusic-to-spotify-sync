@@ -2,7 +2,7 @@
 CSV I/O for playlist data files (BOM-aware), plus JSON copies of the enriched data.
 Author: David
 Date: 2026-03-22
-Version: 0.8.0
+Version: see playlist_sync/__init__.py
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from playlist_sync.config import (
     UNMATCHED_CSV,
 )
 from playlist_sync.models import Track
+from playlist_sync.utils import write_atomically
 
 logger = logging.getLogger("playlist_sync")
 
@@ -141,7 +142,7 @@ def _safe_csv_write(df: pd.DataFrame, path: Path) -> bool:
     still holds the old contents.
     """
     try:
-        df.to_csv(path, index=False, encoding="utf-8-sig")
+        write_atomically(path, lambda p: df.to_csv(p, index=False, encoding="utf-8-sig"))
     except PermissionError:
         fallback = path.with_stem(f"{path.stem}_{datetime.now().strftime('%H%M%S')}")
         df.to_csv(fallback, index=False, encoding="utf-8-sig")
@@ -184,7 +185,7 @@ def write_enriched_csv(tracks: list[Track], path: Path | None = None) -> bool:
     # The JSON copy is a convenience: a failure must not lose the sync result
     json_path = path.with_suffix(".json")
     try:
-        write_tracks_json(tracks, json_path)
+        write_atomically(json_path, lambda p: write_tracks_json(tracks, p))
         logger.info("Wrote JSON copy: %s", json_path)
     except OSError as e:
         logger.warning("Could not write JSON copy %s: %s", json_path, e)

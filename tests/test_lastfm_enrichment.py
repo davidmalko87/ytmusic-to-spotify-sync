@@ -10,13 +10,20 @@ The batch fetchers are replaced by fakes; nothing talks to Last.fm.
 from __future__ import annotations
 
 import argparse
+import io
+import json
+import urllib.error
+import urllib.parse
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
-from playlist_sync import cli, csv_manager, enricher
+from playlist_sync import cli, csv_manager, enricher, ytmusic_client
+from playlist_sync import config as cfg
 from playlist_sync import lastfm_client as lf
 from playlist_sync.models import Track
+from tests.test_sync import YT_ID, FakeWorld, sync, yt_track
 
 
 def _track(title: str, artist: str, album: str = "Album", **kw) -> Track:
@@ -359,3 +366,181 @@ def test_cli_without_flag_skips_flagged_rows_and_hints(
     assert "Skipping 3 track-data and 1 artist-tag row(s)" in out
     assert "lastfm --retry-missing" in out
     assert "All tracks already have Last.fm data and artist tags." in out
+
+
+# ── a fake Last.fm behind the real client ────────────────────────────
+
+
+class FakeLastfm:
+    """Answers every lookup; can be interrupted (Ctrl+C) or unreachable."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.asked: list[tuple[str, str]] = []  # (method, artist)
+        self.interrupt_at: int | None = None
+        self.reachable = True
+        monkeypatch.setattr(lf, "LASTFM_DELAY_SEC", 0)
+        monkeypatch.setattr(lf.urllib.request, "urlopen", self._answer)
+
+    def _answer(self, req, timeout: float = 0) -> io.BytesIO:
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(req.full_url).query)
+        method, artist = query["method"][0], urllib.parse.unquote_plus(query["artist"][0])
+        self.asked.append((method, artist))
+        if len(self.asked) == self.interrupt_at:
+            raise KeyboardInterrupt
+        if not self.reachable:
+            raise urllib.error.URLError("no route to host")
+        reply = ({"track": {"playcount": "10", "listeners": "3"}} if method == "track.getInfo"
+                 else {"artist": {"name": artist, "tags": {"tag": [{"name": f"{artist} tag"}]}}})
+        return io.BytesIO(json.dumps(reply).encode("utf-8"))
+
+
+@pytest.fixture
+def lastfm(monkeypatch: pytest.MonkeyPatch) -> FakeLastfm:
+    return FakeLastfm(monkeypatch)
+
+
+@pytest.fixture
+def world(monkeypatch: pytest.MonkeyPatch, home: Path) -> FakeWorld:
+    world = FakeWorld(monkeypatch, home)
+    cfg.save_setting("LASTFM_API_KEY", "c" * 32)
+    return world
+
+
+def run_lastfm() -> None:
+    cli.dispatch(argparse.Namespace(command="lastfm", verbose=False, dry_run=False))
+
+
+def interrupted(command: Callable[[], None]) -> None:
+    """Run a command during which Ctrl+C is pressed; it must end without a traceback."""
+    try:
+        command()
+    except KeyboardInterrupt:  # would abort the whole pytest session
+        pytest.fail("Ctrl+C escaped as a traceback")
+
+
+# ── Ctrl+C keeps the answers so far ──────────────────────────────────
+
+
+def test_interrupted_lastfm_run_keeps_its_answers(
+        world: FakeWorld, lastfm: FakeLastfm, capsys: pytest.CaptureFixture) -> None:
+    csv_manager.write_enriched_csv([yt_track(n) for n in range(1, 11)])
+    lastfm.interrupt_at = 7
+    interrupted(run_lastfm)
+    assert "Stopped" in capsys.readouterr().out
+    assert sum(t.lastfm_playcount == 10 for t in csv_manager.read_enriched_csv()) == 6
+
+    lastfm.asked.clear()
+    lastfm.interrupt_at = None
+    run_lastfm()
+    methods = [method for method, _ in lastfm.asked]
+    assert (methods.count("track.getInfo"), methods.count("artist.getInfo")) == (4, 10)
+
+
+@pytest.mark.parametrize("step", ["track.getInfo", "artist.getInfo"])
+def test_ctrl_c_in_the_lastfm_step_after_the_push_still_saves_the_sync(
+        world: FakeWorld, lastfm: FakeLastfm, step: str) -> None:
+    lastfm.interrupt_at = 3 if step == "track.getInfo" else 5 + 3
+    interrupted(sync)
+    rows = csv_manager.read_enriched_csv()
+    assert len(world.playlist) == 5 and len(rows) == 5
+    assert sum(t.lastfm_playcount == 10 for t in rows) == (2 if step == "track.getInfo" else 5)
+    assert (cfg.SNAPSHOTS_DIR / "latest.json").exists() and not cfg.MATCH_CACHE.exists()
+    searches = world.match_calls
+    lastfm.interrupt_at = None
+    sync()
+    assert world.match_calls == searches
+    assert all(t.lastfm_playcount and t.artist_tags for t in csv_manager.read_enriched_csv())
+
+
+def test_ctrl_c_in_the_spotify_backfill_still_saves_the_sync(
+        world: FakeWorld, lastfm: FakeLastfm, monkeypatch: pytest.MonkeyPatch) -> None:
+    def ctrl_c(sp: object, tracks: list[Track]) -> list[Track]:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "enrich_with_audio_features", ctrl_c)
+    interrupted(sync)
+    assert len(csv_manager.read_enriched_csv()) == 5 and lastfm.asked == []
+    assert (cfg.SNAPSHOTS_DIR / "latest.json").exists()
+
+
+def test_ctrl_c_in_the_first_lastfm_step_stops_before_spotify(
+        world: FakeWorld, lastfm: FakeLastfm, capsys: pytest.CaptureFixture) -> None:
+    lastfm.reachable = False
+    sync()  # matched, but Last.fm was down
+    world.yt = world.yt[1:] + [yt_track(6)]  # song 1 removed, song 6 added
+    lastfm.reachable = True
+    lastfm.asked.clear()
+    lastfm.interrupt_at = 3
+    interrupted(sync)
+    assert "Stopped" in capsys.readouterr().out
+    assert world.removed == [] and "spotify:track:vid00000006" not in world.playlist
+    rows = {t.track_id: t for t in csv_manager.read_enriched_csv()}
+    assert len(rows) == 6 and sum(t.lastfm_playcount == 10 for t in rows.values()) == 2
+    lastfm.interrupt_at = None
+    sync()
+    assert world.removed == ["spotify:track:vid00000001"]
+    assert "spotify:track:vid00000006" in world.playlist
+
+
+# ── a run Last.fm never answered ─────────────────────────────────────
+
+
+def test_lastfm_exits_1_when_nothing_was_answered(
+        world: FakeWorld, lastfm: FakeLastfm, capsys: pytest.CaptureFixture) -> None:
+    csv_manager.write_enriched_csv([yt_track(n) for n in range(1, 4)])
+    lastfm.reachable = False
+    with pytest.raises(SystemExit) as stop:
+        run_lastfm()
+    out = capsys.readouterr().out
+    assert stop.value.code == 1 and "no answer" in out and "enrichment complete" not in out
+
+
+# ── artists with a comma in their own name ───────────────────────────
+
+
+COMMA_ARTISTS = [("September", ["Earth, Wind & Fire"]), ("EARFQUAKE", ["Tyler, The Creator"]),
+                 ("This Is What You Came For", ["Calvin Harris", "Rihanna"])]
+LOOKED_UP = ["Earth, Wind & Fire", "Tyler, The Creator", "Calvin Harris"]
+
+
+@pytest.fixture
+def comma_world(world: FakeWorld, monkeypatch: pytest.MonkeyPatch) -> FakeWorld:
+    """The fake sync world, with the tracks coming from ytmusicapi's own item shape."""
+    class FakeYTMusic:
+        def get_playlist(self, playlist_id: str, limit: int | None = 100) -> dict:
+            return {"trackCount": 3, "tracks": [
+                {"videoId": f"vid{n:08d}", "title": title, "album": {"name": "Album"},
+                 "artists": [{"name": a, "id": "UC1"} for a in artists], "duration_seconds": 200}
+                for n, (title, artists) in enumerate(COMMA_ARTISTS)]}
+
+    monkeypatch.setattr(ytmusic_client, "get_ytmusic_client", lambda auth: FakeYTMusic())
+    monkeypatch.setattr(cli, "fetch_playlist_tracks", ytmusic_client.fetch_playlist_tracks)
+    return world
+
+
+def test_sync_looks_up_a_comma_name_whole(comma_world: FakeWorld, lastfm: FakeLastfm) -> None:
+    sync()
+    assert [a for m, a in lastfm.asked if m == "track.getInfo"] == LOOKED_UP
+    assert [a for m, a in lastfm.asked if m == "artist.getInfo"] == LOOKED_UP
+    rows = csv_manager.read_enriched_csv()
+    assert [t.artist for t in rows] == ["Earth, Wind & Fire", "Tyler, The Creator",
+                                        "Calvin Harris, Rihanna"]
+    assert rows[0].artist_tags == "earth, wind & fire tag"
+
+
+@pytest.mark.parametrize("again", [sync, run_lastfm])
+def test_rows_from_the_csv_are_looked_up_whole_too(
+        comma_world: FakeWorld, lastfm: FakeLastfm, again: Callable[[], None]) -> None:
+    lastfm.reachable = False
+    sync()  # the CSV has the rows, Last.fm never answered
+    lastfm.reachable = True
+    lastfm.asked.clear()
+    again()
+    assert [a for m, a in lastfm.asked if m == "artist.getInfo"] == LOOKED_UP
+
+
+def test_dry_run_counts_the_artists_it_would_look_up(
+        comma_world: FakeWorld, lastfm: FakeLastfm, capsys: pytest.CaptureFixture) -> None:
+    csv_manager.write_enriched_csv(ytmusic_client.fetch_playlist_tracks("auth", YT_ID))
+    cli.dispatch(argparse.Namespace(command="lastfm", verbose=False, dry_run=True))
+    assert "artist tags for 3 unique artists" in capsys.readouterr().out

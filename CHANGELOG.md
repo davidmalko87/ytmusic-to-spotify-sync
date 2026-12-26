@@ -6,6 +6,36 @@ This project follows [Semantic Versioning](https://semver.org/): `MAJOR.MINOR.PA
 
 ---
 
+## [0.8.1] - 2026-12-26
+
+### Fixed
+- **`sync-likes` saves all likes again** ([#29](https://github.com/davidmalko87/ytmusic-to-spotify-sync/issues/29)). Spotify takes 40 tracks per Liked Songs request and the tool sent 50, so every full batch was refused, run after run; un-liking 41 or more songs at once failed the same way. Run `sync-likes` once more: the likes that were refused are saved without a new search.
+- `sync-likes` keeps the match data (method, confidence, ISRC, link) of a like whose save failed and no longer dates it as synced. Details a second 0.8.0 run already dropped stay empty. New likes are saved in YT Music's order, not a random one.
+- **An expired YT Music login, a refused request or a missing connection no longer ends in a traceback.** Every command prints one short message and exits 1. Unexpected errors are also written to `playlist_sync.log`.
+- **`sync` no longer reports success when `playlist_enriched.csv` is open in Excel.** It exits 1, and the next sync has the matches without searching again. `lastfm`, `classify` and `retry-unmatched` exit 1 in that case too.
+- A kill or a full disk while a CSV, a snapshot or a YT Music export is written leaves the previous version. On Windows, a program that reads `match_cache.json` at the wrong moment (a virus scanner, say) no longer ends a sync. A damaged `snapshots/latest.json`, which made every `sync`, `diff` and `sync-likes` crash, is replaced by its newest dated copy, with a warning.
+- **Audio-feature columns stay empty when Spotify refuses them.** They were filled with zeros that looked like measurements; existing zeros go with the next sync. During an outage or a long rate limit this step now stops at once, and the tracks it missed are asked for again next time.
+- `retry-unmatched` keeps the matches found before a rate limit, an outage or `Ctrl+C` stopped it, and the next run continues with the rest. One failed search skips only that track.
+- `Ctrl+C` during `lastfm`, or while `sync` pushes, fetches metadata or asks Last.fm, keeps the work done so far.
+- `import-yt` no longer gives up because the first two tracks are unavailable, so repeating an import with `--to` reaches the new tracks. It stops when the connection is lost or nothing goes in any more (50 new tracks in a row refused, or 200 an earlier import could not add either), and lists the refused videos.
+- `export-yt --output` keeps dots in the name. `backup-2026.12.25` and `backup-2026.12.26` both became `backup-2026.12.json`, so the second export replaced the first.
+- `export-yt` warns when YT Music lists fewer tracks than the playlist's header counts, and stores that number as `expected_track_count`. The exit code stays 0, because unavailable tracks are counted but not listed.
+- Matches with another version of a song (live, remix, acoustic, part 2) go to `review.csv` whatever the length of the title; only very short titles did.
+- Last.fm: a rate limit is waited out; it used to cause 50 quick failures and a hint to check the API key. Artists with a comma in their name (`Earth, Wind & Fire`) are looked up whole. Rows that already got the data of the shorter name keep it; after the next sync, empty their `artist_tags` and `lastfm_playcount` cells and run `lastfm --retry-missing`, then `classify --force`.
+- `lastfm` exits 1 when Last.fm answered no request at all (wrong key, no connection).
+- A repeated `sync --from-csv` of an unchanged file without a `platform` column no longer shows every track as added and removed.
+- Two YT Music entries that match one Spotify track both get its metadata; one stayed empty.
+- `unmatched.csv` and `skipped.csv` are removed once they have nothing to list, so `status` no longer counts tracks that are matched or gone.
+- `classify` no longer crashes on a CSV without tracks, nor `status` on an `unmatched.csv` a spreadsheet saved in another encoding, nor any command on a `.env` that is not UTF-8.
+- Dry runs no longer say that progress or files were saved, and `import-csv --dry-run` says when the real import needs `--force`.
+
+### Changed
+- `sync --limit` refuses negative numbers, which skipped the last tracks instead of limiting the run; `--limit 0` still means no limit.
+- `export-yt --all` says that it ignores `--output`.
+- Python 3.14 is supported; CI also runs on 3.15.
+
+---
+
 ## [0.8.0] - 2026-10-21
 
 ### Added

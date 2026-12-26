@@ -2,19 +2,21 @@
 YT Music API wrapper using ytmusicapi with browser auth.
 Author: David
 Date: 2026-03-22
-Version: 0.1.0
+Version: see playlist_sync/__init__.py
 """
 
 from __future__ import annotations
 
+import functools
 import itertools
 import json
 import logging
 import re
 import shlex
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
 if TYPE_CHECKING:
     from ytmusicapi import YTMusic
@@ -26,6 +28,9 @@ from playlist_sync.config import (
     make_private,
 )
 from playlist_sync.models import Track
+from playlist_sync.utils import write_atomically
+
+T = TypeVar("T")
 
 logger = logging.getLogger("playlist_sync")
 
@@ -277,12 +282,48 @@ def setup_browser_auth(output_path: str = "browser.json", display_path: str | No
             return False
 
 
+class YTMusicUnavailable(RuntimeError):
+    """YT Music could not be reached, refused a request or sent no usable data."""
+
+
+def _explain_failures(fetch: Callable[..., T]) -> Callable[..., T]:
+    """Make a fetch raise one short YTMusicUnavailable for whatever goes wrong in it.
+
+    ytmusicapi lets everything through: its own errors for an HTTP failure, a
+    KeyError carrying the whole page when the login expired, requests errors,
+    and Type- and AttributeErrors for JSON of another shape.
+    """
+    @functools.wraps(fetch)
+    def wrapper(*args: object, **kwargs: object) -> T:
+        from ytmusicapi.exceptions import YTMusicError
+
+        try:
+            return fetch(*args, **kwargs)
+        except OSError as e:
+            raise YTMusicUnavailable(f"could not reach YT Music ({e})") from e
+        except LookupError as e:
+            logger.debug("Unreadable YT Music page: %.500s", e)
+            raise YTMusicUnavailable("YT Music sent a page that does not hold the data") from e
+        except (YTMusicError, ValueError, TypeError, AttributeError) as e:
+            reason = " ".join(str(e).split())
+            raise YTMusicUnavailable(f"YT Music answered with an error ({reason})") from e
+    return wrapper
+
+
 def get_ytmusic_client(auth_file: str) -> YTMusic:
-    """Create an authenticated YTMusic client."""
+    """Create an authenticated YTMusic client; YTMusicUnavailable for an unusable login."""
     from ytmusicapi import YTMusic
-    return YTMusic(auth_file)
+    from ytmusicapi.exceptions import YTMusicError
+
+    try:
+        return YTMusic(auth_file)
+    except OSError as e:
+        raise YTMusicUnavailable(f"could not reach YT Music ({e})") from e
+    except (YTMusicError, LookupError, ValueError, TypeError, AttributeError) as e:
+        raise YTMusicUnavailable(f"the YT Music login in {auth_file} is damaged ({e})") from e
 
 
+@_explain_failures
 def list_library_playlists(auth_file: str) -> list[dict[str, str]]:
     """Return the playlists in the user's YT Music library as {id, title, count}."""
     ytm = get_ytmusic_client(auth_file)
@@ -301,6 +342,7 @@ def list_library_playlists(auth_file: str) -> list[dict[str, str]]:
     return playlists
 
 
+@_explain_failures
 def get_playlist_info(auth_file: str, playlist_id: str) -> dict[str, str]:
     """Look up one playlist's title and size; raises if YT Music cannot open it."""
     ytm = get_ytmusic_client(auth_file)
@@ -312,12 +354,17 @@ def get_playlist_info(auth_file: str, playlist_id: str) -> dict[str, str]:
     }
 
 
+@_explain_failures
 def get_playlist_video_ids(auth_file: str, playlist_id: str) -> tuple[list[str], bool]:
     """Return (videoIds already in the playlist, whether this account owns it)."""
     ytm = get_ytmusic_client(auth_file)
     playlist = ytm.get_playlist(playlist_id, limit=None)
     ids = [t["videoId"] for t in playlist.get("tracks") or [] if t and t.get("videoId")]
     return ids, bool(playlist.get("owned"))
+
+
+# What ytmusicapi trips over in an answer that is not JSON, or JSON of another shape
+_BAD_REPLIES = (ValueError, LookupError, TypeError, AttributeError)
 
 
 def _write_succeeded(response: object) -> bool:
@@ -334,7 +381,7 @@ def create_yt_playlist(auth_file: str, title: str, description: str, privacy: st
     try:
         result = ytm.create_playlist(clean_title, description.replace("<", "(").replace(">", ")"),
                                      privacy_status=privacy)
-    except (YTMusicError, OSError, ValueError) as e:  # HTTP errors, network, bad replies
+    except (YTMusicError, OSError, *_BAD_REPLIES) as e:
         raise RuntimeError(f"YT Music did not create the playlist: {e}") from e
     if isinstance(result, str) and result:
         return result
@@ -348,12 +395,20 @@ def add_yt_playlist_items(auth_file: str, playlist_id: str, video_ids: list[str]
     ytm = get_ytmusic_client(auth_file)
     try:
         response = ytm.add_playlist_items(playlist_id, video_ids, duplicates=False)
-    except (YTMusicError, OSError, ValueError) as e:  # HTTP errors, network, bad replies
+    except (YTMusicError, OSError, *_BAD_REPLIES) as e:
         raise RuntimeError(f"YT Music refused to add the tracks: {e}") from e
     if not _write_succeeded(response):
         raise RuntimeError(f"YT Music refused to add the tracks: {response}")
 
 
+def _artist_names(item: dict) -> tuple[str, str]:
+    """(all artists joined with ', ', the first one when its own name has a comma)."""
+    artists = item.get("artists")
+    names = [a.get("name") or "" for a in artists if a] if isinstance(artists, list) else []
+    return ", ".join(names), names[0] if names and "," in names[0] else ""
+
+
+@_explain_failures
 def fetch_playlist_tracks(
     auth_file: str,
     playlist_id: str,
@@ -369,14 +424,10 @@ def fetch_playlist_tracks(
         if item is None:
             continue
 
-        artists = item.get("artists")
-        if artists and isinstance(artists, list):
-            artist_str = ", ".join(a.get("name", "") for a in artists if a)
-        else:
-            artist_str = ""
+        artist_str, lead_artist = _artist_names(item)
 
         album_info = item.get("album")
-        album_str = album_info.get("name", "") if album_info else ""
+        album_str = (album_info.get("name") or "") if album_info else ""
 
         duration_sec = 0.0
         if item.get("duration_seconds"):
@@ -398,7 +449,7 @@ def fetch_playlist_tracks(
         video_id = item.get("videoId", "")
 
         track = Track(
-            title=item.get("title", ""),
+            title=item.get("title") or "",
             artist=artist_str,
             album=album_str,
             isrc=item.get("isrc", ""),
@@ -406,11 +457,54 @@ def fetch_playlist_tracks(
             track_id=video_id,
             duration=duration_sec,
             url=f"https://music.youtube.com/watch?v={video_id}" if video_id else "",
+            lead_artist=lead_artist,
         )
         tracks.append(track)
 
     logger.info("Fetched %d tracks from YT Music playlist", len(tracks))
     return tracks
+
+
+def _write_snapshot(dated: Path, data: dict) -> None:
+    """Write a snapshot to its dated file and to latest.json beside it."""
+    text = json.dumps(data, indent=2, ensure_ascii=False)
+    for path in (dated, dated.with_name("latest.json")):
+        write_atomically(path, lambda p: p.write_text(text, encoding="utf-8"))
+
+
+def read_snapshot(folder: Path, dated: str, warn: bool) -> tuple[dict, list[Track]] | None:
+    """A folder's latest.json, or its newest readable dated copy when that one is damaged.
+
+    None without a latest.json: a first run, or one the menu archived on purpose.
+    """
+    latest = folder / "latest.json"
+    if not latest.exists():
+        return None
+    for path in (latest, *sorted(folder.glob(dated), reverse=True)):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            tracks = [
+                Track(
+                    title=t["title"],
+                    artist=t["artist"],
+                    album=t.get("album", ""),
+                    track_id=t.get("trackId", ""),
+                    duration=t.get("duration", 0.0),
+                    platform=t.get("platform", "ytmusic"),  # not recorded before 0.8.1
+                    lead_artist=t.get("leadArtist", ""),
+                )
+                for t in data["tracks"]
+            ]
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            logger.debug("Unreadable snapshot %s: %s", path, e)
+            continue
+        if warn and path != latest:
+            print(f"WARNING: {latest} is damaged; using its copy {path.name}.")
+        return data, tracks
+    if warn:
+        print(f"WARNING: {latest} is damaged and has no readable copy, "
+              "so there is no earlier state to compare with.")
+    return None
 
 
 def save_snapshot(tracks: list[Track], playlist_id: str = "") -> Path:
@@ -435,15 +529,14 @@ def save_snapshot(tracks: list[Track], playlist_id: str = "") -> Path:
                 "artist": t.artist,
                 "album": t.album,
                 "duration": t.duration,
+                "platform": t.platform,
+                **({"leadArtist": t.lead_artist} if t.lead_artist else {}),
             }
             for t in tracks
         ],
     }
 
-    snapshot_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-
-    latest_path = SNAPSHOTS_DIR / "latest.json"
-    latest_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    _write_snapshot(snapshot_path, data)
 
     logger.info("Snapshot saved: %s (%d tracks)", snapshot_path.name, len(tracks))
     return snapshot_path
@@ -451,34 +544,18 @@ def save_snapshot(tracks: list[Track], playlist_id: str = "") -> Path:
 
 def latest_snapshot_playlist_id() -> str:
     """Return the playlist ID recorded in the latest snapshot ('' if unknown)."""
-    latest_path = SNAPSHOTS_DIR / "latest.json"
-    try:
-        data = json.loads(latest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ""
-    return str(data.get("playlist_id") or "") if isinstance(data, dict) else ""
+    snapshot = read_snapshot(SNAPSHOTS_DIR, "snapshot_*.json", warn=False)
+    return str(snapshot[0].get("playlist_id") or "") if snapshot else ""
 
 
 def load_latest_snapshot() -> list[Track] | None:
     """Load the most recent snapshot, or None if no snapshots exist."""
-    latest_path = SNAPSHOTS_DIR / "latest.json"
-    if not latest_path.exists():
+    snapshot = read_snapshot(SNAPSHOTS_DIR, "snapshot_*.json", warn=True)
+    if snapshot is None:
         logger.debug("No latest snapshot found")
         return None
 
-    data = json.loads(latest_path.read_text(encoding="utf-8"))
-    tracks = [
-        Track(
-            title=t["title"],
-            artist=t["artist"],
-            album=t.get("album", ""),
-            track_id=t.get("trackId", ""),
-            duration=t.get("duration", 0.0),
-            platform="ytmusic",
-        )
-        for t in data["tracks"]
-    ]
-
+    data, tracks = snapshot
     logger.info("Loaded latest snapshot: %d tracks (from %s)", len(tracks), data.get("timestamp", "?"))
     return tracks
 
@@ -494,6 +571,7 @@ class LikedSongsAuthError(RuntimeError):
     """YT Music returned an unauthenticated 'Sign in' page for the LM endpoint."""
 
 
+@_explain_failures
 def fetch_liked_tracks(auth_file: str) -> list[Track]:
     """Fetch all liked songs from YT Music (the implicit `LM` playlist).
 
@@ -542,14 +620,10 @@ def fetch_liked_tracks(auth_file: str) -> list[Track]:
         if item is None:
             continue
 
-        artists = item.get("artists")
-        if artists and isinstance(artists, list):
-            artist_str = ", ".join(a.get("name", "") for a in artists if a)
-        else:
-            artist_str = ""
+        artist_str, _ = _artist_names(item)
 
         album_info = item.get("album")
-        album_str = album_info.get("name", "") if album_info else ""
+        album_str = (album_info.get("name") or "") if album_info else ""
 
         duration_sec = 0.0
         if item.get("duration_seconds"):
@@ -570,7 +644,7 @@ def fetch_liked_tracks(auth_file: str) -> list[Track]:
         video_id = item.get("videoId", "")
 
         tracks.append(Track(
-            title=item.get("title", ""),
+            title=item.get("title") or "",
             artist=artist_str,
             album=album_str,
             isrc=item.get("isrc", ""),
@@ -606,10 +680,7 @@ def save_likes_snapshot(tracks: list[Track]) -> Path:
         ],
     }
 
-    snapshot_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-
-    latest_path = LIKES_SNAPSHOTS_DIR / "latest.json"
-    latest_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    _write_snapshot(snapshot_path, data)
 
     logger.info("Likes snapshot saved: %s (%d tracks)", snapshot_path.name, len(tracks))
     return snapshot_path
@@ -617,22 +688,10 @@ def save_likes_snapshot(tracks: list[Track]) -> Path:
 
 def load_latest_likes_snapshot() -> list[Track] | None:
     """Load the most recent likes snapshot, or None if no snapshots exist."""
-    latest_path = LIKES_SNAPSHOTS_DIR / "latest.json"
-    if not latest_path.exists():
+    snapshot = read_snapshot(LIKES_SNAPSHOTS_DIR, "likes_*.json", warn=True)
+    if snapshot is None:
         return None
 
-    data = json.loads(latest_path.read_text(encoding="utf-8"))
-    tracks = [
-        Track(
-            title=t["title"],
-            artist=t["artist"],
-            album=t.get("album", ""),
-            track_id=t.get("trackId", ""),
-            duration=t.get("duration", 0.0),
-            platform="ytmusic",
-        )
-        for t in data["tracks"]
-    ]
-
+    _, tracks = snapshot
     logger.info("Loaded latest likes snapshot: %d tracks", len(tracks))
     return tracks

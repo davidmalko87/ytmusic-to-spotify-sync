@@ -2,7 +2,7 @@
 Spotify metadata and audio features enrichment for matched tracks.
 Author: David
 Date: 2026-10-18
-Version: 0.5.0
+Version: see playlist_sync/__init__.py
 
 Enriches tracks with Spotify metadata (ISRC, release date, explicit,
 popularity, artist genres), audio features (danceability, energy, etc.),
@@ -22,6 +22,7 @@ from datetime import datetime
 import spotipy
 
 from playlist_sync.lastfm_client import (
+    LastfmStopped,
     get_artists_info_batch,
     get_tracks_info_batch,
 )
@@ -211,11 +212,6 @@ def _pick_genre(tags: list[str]) -> str:
 # "Arrakis" got a metal band's tags, "Electronic Arts" got jazz.
 
 
-def _first_artist(artist: str) -> str:
-    """Primary artist of a comma-joined artist string."""
-    return artist.split(",")[0].strip()
-
-
 def _is_channel_upload(track: Track) -> bool:
     """True for a YT Music track with no album (a plain YouTube upload)."""
     return track.skip_reason == "no_album" or (
@@ -226,7 +222,7 @@ def _is_channel_upload(track: Track) -> bool:
 def _album_artists(tracks: list[Track]) -> set[str]:
     """Casefolded primary artists that have at least one track with an album."""
     return {
-        _first_artist(t.artist).casefold()
+        t.first_artist.casefold()
         for t in tracks
         if t.artist and t.album.strip() and not _is_channel_upload(t)
     }
@@ -241,7 +237,7 @@ def _artist_is_trusted(track: Track, album_artists: set[str]) -> bool:
     """
     if not _is_channel_upload(track):
         return True
-    name = _first_artist(track.artist).casefold()
+    name = track.first_artist.casefold()
     if not name:
         return False
     if name in album_artists:
@@ -294,12 +290,17 @@ def classify_all_tracks(tracks: list[Track]) -> int:
     return classified
 
 
+def mark_synced(track: Track) -> None:
+    """Stamp a track as synced now; first_synced keeps the first date."""
+    track.last_synced = datetime.now().isoformat(timespec="seconds")
+    if not track.first_synced:
+        track.first_synced = track.last_synced
+
+
 def apply_match_to_track(track: Track, result: MatchResult) -> Track:
     """Apply a successful match result to enrich a track."""
     if not result.matched:
         return track
-
-    now = datetime.now().isoformat(timespec="seconds")
 
     track.spotify_uri = result.spotify_uri
     track.spotify_url = result.spotify_url
@@ -311,15 +312,22 @@ def apply_match_to_track(track: Track, result: MatchResult) -> Track:
     track.track_number = result.track_number
     track.match_method = result.method
     track.match_confidence = result.confidence
-    track.last_synced = now
-
-    if not track.first_synced:
-        track.first_synced = now
+    mark_synced(track)
 
     if result.isrc and not track.isrc:
         track.isrc = result.isrc
 
     return track
+
+
+def reuse_playlist_match(like: Track, row: Track) -> Track:
+    """Give a like the Spotify match the playlist sync already has for the same video."""
+    for name in ("spotify_uri", "spotify_url", "spotify_duration_ms", "explicit",
+                 "album_release_date", "popularity", "album_type", "track_number"):
+        setattr(like, name, getattr(row, name))
+    like.isrc = like.isrc or row.isrc
+    like.match_method, like.match_confidence = "reused_from_playlist", 1.0
+    return like
 
 
 def apply_audio_features(track: Track, features: dict) -> Track:
@@ -359,12 +367,12 @@ def backfill_track_metadata(
         logger.info("All matched tracks already have Spotify metadata or were attempted")
         return tracks
 
-    # Build {spotify_id: Track} map
-    track_id_map: dict[str, Track] = {}
+    # {spotify_id: tracks}: two YT Music entries can match one Spotify track
+    track_id_map: dict[str, list[Track]] = {}
     for t in needs_backfill:
         sp_id = t.spotify_uri.split(":")[-1] if t.spotify_uri else ""
         if sp_id:
-            track_id_map[sp_id] = t
+            track_id_map.setdefault(sp_id, []).append(t)
 
     logger.info("Backfilling Spotify metadata for %d tracks...", len(track_id_map))
     not_fetched: set[str] = set()
@@ -378,8 +386,7 @@ def backfill_track_metadata(
 
     enriched_count = 0
     for sp_id, sp_data in sp_tracks.items():
-        if sp_id in track_id_map:
-            t = track_id_map[sp_id]
+        for t in track_id_map.get(sp_id, []):
             t.spotify_duration_ms = sp_data.get("duration_ms", 0)
             t.explicit = sp_data.get("explicit", False)
             t.popularity = sp_data.get("popularity", 0)
@@ -397,7 +404,7 @@ def backfill_track_metadata(
 
             enriched_count += 1
 
-    logger.info("Backfilled metadata for %d/%d tracks", enriched_count, len(track_id_map))
+    logger.info("Backfilled metadata for %d/%d tracks", enriched_count, len(needs_backfill))
     return tracks
 
 
@@ -486,28 +493,33 @@ def enrich_with_audio_features(
         logger.info("All matched tracks already have audio features (or were attempted)")
         return tracks
 
-    # Extract Spotify track IDs from URIs (spotify:track:XXXXX -> XXXXX)
-    track_id_map: dict[str, Track] = {}
+    # Spotify track IDs from URIs (spotify:track:XXXXX -> XXXXX); two YT Music
+    # entries can match one Spotify track
+    track_id_map: dict[str, list[Track]] = {}
     for t in needs_features:
         sp_id = t.spotify_uri.split(":")[-1] if t.spotify_uri else ""
         if sp_id:
-            track_id_map[sp_id] = t
+            track_id_map.setdefault(sp_id, []).append(t)
 
     logger.info("Fetching audio features for %d tracks...", len(track_id_map))
-    features = get_audio_features_batch(sp, list(track_id_map.keys()))
-
-    enriched_count = 0
-    for sp_id, feat in features.items():
-        if sp_id in track_id_map:
-            apply_audio_features(track_id_map[sp_id], feat)
-            track_id_map[sp_id].audio_features_fetched = True
-            enriched_count += 1
-
-    # Mark all attempted tracks so we don't retry on 403
-    for t in needs_features:
-        t.audio_features_fetched = True
-
-    logger.info("Applied audio features to %d/%d tracks", enriched_count, len(track_id_map))
+    features: dict[str, dict] = {}
+    lost: set[str] = set()
+    not_fetched = set(track_id_map)
+    try:
+        get_audio_features_batch(sp, list(track_id_map), failed=lost, features=features)
+        not_fetched = lost
+    finally:
+        # One request per track: a long rate limit or Ctrl+C keeps what came before it.
+        # Attempted means Spotify answered (values, nothing, or a 403 lockout); a
+        # track it did not get to is left for the next run
+        for sp_id, same_track in track_id_map.items():
+            for t in same_track:
+                if sp_id in features:
+                    apply_audio_features(t, features[sp_id])
+                if sp_id in features or sp_id not in not_fetched:
+                    t.audio_features_fetched = True
+        logger.info("Applied audio features to %d/%d Spotify tracks", len(features),
+                    len(track_id_map))
     return tracks
 
 
@@ -525,7 +537,7 @@ def lastfm_track_candidates(
     # get re-queried on every sync run forever.
     return [
         t for t in tracks
-        if not t.lastfm_playcount and t.title and t.artist
+        if not t.lastfm_playcount and t.title and t.first_artist
         and (ignore_attempted or not t.lastfm_track_attempted)
     ]
 
@@ -533,7 +545,7 @@ def lastfm_track_candidates(
 def _wants_artist_tags(track: Track, ignore_attempted: bool = False) -> bool:
     """True if artist.getInfo has not been answered for this track yet."""
     return (
-        not track.artist_tags and bool(track.artist)
+        not track.artist_tags and bool(track.first_artist)
         and (ignore_attempted or not track.lastfm_attempted)
     )
 
@@ -593,13 +605,17 @@ def backfill_lastfm_data(
     # so one lookup fans out to every track with that artist + title.
     pair_to_tracks: dict[tuple[str, str], list[Track]] = {}
     for t in needs_lastfm:
-        pair_to_tracks.setdefault((t.artist, t.title), []).append(t)
+        pair_to_tracks.setdefault((t.first_artist, t.title), []).append(t)
 
     logger.info(
         "Fetching Last.fm data for %d tracks (%d unique artist + title pairs)...",
         len(needs_lastfm), len(pair_to_tracks),
     )
-    results = get_tracks_info_batch(api_key, list(pair_to_tracks))
+    stopped: LastfmStopped | None = None
+    try:
+        results = get_tracks_info_batch(api_key, list(pair_to_tracks))
+    except LastfmStopped as e:  # Ctrl+C: keep the answers so far, then stop
+        results, stopped = e.results, e
 
     enriched_count = 0
     for key, info in results.items():
@@ -614,6 +630,8 @@ def backfill_lastfm_data(
         enriched_count, len(needs_lastfm),
         sum(1 for t in needs_lastfm if not t.lastfm_track_attempted),
     )
+    if stopped is not None:
+        raise stopped
     return tracks
 
 
@@ -661,23 +679,19 @@ def backfill_lastfm_artist_tags(
             t.lastfm_attempted = False
 
     # Map "first artist name" -> list of Track objects sharing that artist.
-    # We split on comma and use the primary artist for the lookup, the same
-    # way Last.fm's track endpoint does it.
     artist_to_tracks: dict[str, list[Track]] = {}
     for t in needs_artist_tags:
-        first_artist = _first_artist(t.artist)
-        if first_artist:
-            artist_to_tracks.setdefault(first_artist, []).append(t)
-
-    if not artist_to_tracks:
-        logger.info("No artist names to look up")
-        return tracks
+        artist_to_tracks.setdefault(t.first_artist, []).append(t)
 
     logger.info(
         "Fetching Last.fm artist tags for %d unique artists (covers %d tracks)...",
         len(artist_to_tracks), len(needs_artist_tags),
     )
-    artist_data = get_artists_info_batch(api_key, list(artist_to_tracks.keys()))
+    stopped: LastfmStopped | None = None
+    try:
+        artist_data = get_artists_info_batch(api_key, list(artist_to_tracks.keys()))
+    except LastfmStopped as e:  # Ctrl+C: keep the answers so far, then stop
+        artist_data, stopped = e.results, e
 
     # Artists whose request failed are missing from artist_data and stay
     # unmarked, so the next run retries them instead of writing them off.
@@ -704,4 +718,6 @@ def backfill_lastfm_artist_tags(
         len(artist_to_tracks),
         len(artist_to_tracks) - len(artist_data),
     )
+    if stopped is not None:
+        raise stopped
     return tracks

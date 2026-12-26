@@ -156,7 +156,7 @@ ytmusic-sync              # or, from a clone: python playlist_sync.py
 
 ```
 ==================================================================
-  YT Music -> Spotify Sync   v0.8.0
+  YT Music -> Spotify Sync   v0.8.1
 ==================================================================
   Settings folder: C:\Users\you\ytmusic-to-spotify-sync
 
@@ -253,7 +253,9 @@ PLAYLIST_SYNC_HOME=/srv/ytmusic-sync ytmusic-sync sync --limit 200
 
 Run `setup` once interactively first — it also caches the Spotify login, which needs a browser the
 first time. After that the other commands run unattended: when something is not configured they
-print what is missing and exit with code 1 instead of asking.
+print what is missing and exit with code 1 instead of asking. The same goes for an expired YT Music
+login, a refused request or a missing connection: one short message, exit code 1, and details in
+`playlist_sync.log`.
 
 ---
 
@@ -292,10 +294,10 @@ Before scoring, passes 2 and 3 drop every candidate that fails a hard check. Thi
 same-title songs by other artists, other songs by the same artist and much longer versions:
 
 - the title must be at least 60 % similar (version suffixes such as ` - 2015 Remaster` or
-  `(Live)` are ignored for this). A match that passes only once a suffix is ignored gets a
-  confidence below 0.75 when that suffix names another version (` - Extended Remix`, `(Part 2)`,
-  `(Live)`); remaster, mono, edition and radio-edit notes do not count. The best candidate is
-  chosen first, so this flag never lets another version win;
+  `(Live)` are ignored for this). When only one of the two titles names another version
+  (` - Extended Remix`, `(Part 2)`, `(Live)`), or they name different ones, the match gets a
+  confidence below 0.75; remaster, mono, edition and radio-edit notes do not count. The best
+  candidate is chosen first, so this flag never lets another version win;
 - when both durations are known, they may differ by 15 s at most;
 - one of the track's artists must be at least 60 % similar to one of the Spotify artists. An
   artist written in another alphabet (`Zemfira` / `Земфира`) still passes when the title is
@@ -317,9 +319,13 @@ Unmatched tracks are written to `data/unmatched.csv` and can be retried later wi
 `sync` exits with code 1 when the Spotify playlist cannot be opened or is not yours (checked
 before any search), or when matched tracks could not be added or removed tracks could not be
 taken off Spotify, including a long rate limit or a network error while it adds or removes them.
-Nothing is lost: the next sync retries them. A rate limit or `Ctrl+C` during matching still
-exits 0 with progress saved, and so does a rate limit in the metadata backfill after the push
-(the next sync fetches the rest).
+Nothing is lost: the next sync retries them. It also exits 1 when `playlist_enriched.csv` is open
+in Excel and could not be updated: close it and sync again; nothing is searched twice. A rate limit
+or `Ctrl+C` during matching still exits 0 with progress saved, and so does a rate limit or `Ctrl+C`
+in the metadata and Last.fm steps after the push (the next sync fetches the rest).
+
+`retry-unmatched` works the same way: stopped by a rate limit or `Ctrl+C`, it keeps the matches
+found so far (the next sync adds them to Spotify) and the next retry continues with the rest.
 
 Removals are only applied against the source the sync data came from. After switching
 `YTMUSIC_PLAYLIST_ID` (by hand, or in the menu without archiving), the first sync of the new
@@ -330,7 +336,10 @@ current source also lists, as 0.7 did.
 
 Matches found by a run that was stopped before they reached Spotify are kept in
 `data/match_cache.json` and added by the next sync. If that file cannot be read, it is renamed to
-`match_cache.json.bad` with a warning; run `repush` once so nothing it held is missing.
+`match_cache.json.bad` with a warning; run `repush` once so nothing it held is missing. The CSVs,
+snapshots and YT Music exports are replaced only once they are written completely, so a kill or a
+full disk leaves the previous version. A damaged `snapshots/latest.json` is replaced by its newest
+readable dated copy, with a warning.
 
 ---
 
@@ -353,7 +362,7 @@ The sync produces `data/playlist_enriched.csv` with **50 columns**:
 | `tempo`, `key`, `mode`, `loudness` | Spotify audio features |
 | `speechiness`, `acousticness` | Spotify audio features |
 | `instrumentalness`, `liveness`, `time_signature` | Spotify audio features |
-| `audio_features_fetched` | Skip-flag — audio features endpoint already attempted |
+| `audio_features_fetched` | Skip-flag — audio features endpoint already attempted. When Spotify refused or had no data, the twelve columns above stay empty |
 | `lastfm_playcount`, `lastfm_listeners`, `lastfm_tags` | Last.fm `track.getInfo` |
 | **`artist_tags`** | Last.fm `artist.getInfo` — much denser than track tags |
 | `tag_source` | Which source filled `artist_tags` (`lastfm_artist`, …) |
@@ -371,6 +380,8 @@ The sync produces `data/playlist_enriched.csv` with **50 columns**:
 `primary_genre` and `mood` are **derived locally** from the tag pool (`artist_tags` + `lastfm_tags`) — no API calls. This runs automatically at the end of every `sync` and `lastfm` command, and can be triggered standalone with `ytmusic-sync classify` (or `--force` to re-bucket rows that already have values).
 
 The classifier uses word-boundary tokenisation, so compound tags like `deep house` map to the `electronic` bucket via `house`, and `post-rock` correctly maps to `rock` (not `soundtrack` via `ost`).
+
+Last.fm lookups use the first artist of a track; one whose own name has a comma (`Earth, Wind & Fire`) is looked up whole when YT Music lists it as a single artist. A rate limit is waited out in three growing pauses, then the rest is left for the next run. `Ctrl+C` keeps the answers so far, and `lastfm` exits with code 1 when Last.fm answered nothing at all.
 
 A tag that is itself a bucket keyword counts only for that bucket, so `post-punk` is `rock` and never `punk`. Bare `hardcore` decides nothing (it tags hardcore techno as often as hardcore punk), and a `punk` tag loses to a higher-ranked tag of an unrelated genre (`electronic, french, punk` is `electronic`). For YouTube uploads without an album, whose "artist" is usually the uploading channel, artist tags are ignored unless that artist also has album tracks in the library or is named in the title.
 
@@ -401,7 +412,7 @@ Mood labels: `chill`, `energetic`, `dark`, `sad`, `happy`, `epic`, `romantic`, `
 ytmusic-sync sync-likes
 ```
 
-Mirrors your YT Music **Liked Songs** to Spotify's **Liked Songs** library (`/me/tracks`). Uses the same 3-pass matcher and reuses Spotify URIs already discovered during regular playlist sync, so a track present in both places is matched only once. It needs the YT Music login and the Spotify app keys, but no Spotify playlist.
+Mirrors your YT Music **Liked Songs** to Spotify's **Liked Songs** library (`/me/library`, 40 tracks per request). Uses the same 3-pass matcher and reuses Spotify URIs already discovered during regular playlist sync, so a track present in both places is matched only once. It needs the YT Music login and the Spotify app keys, but no Spotify playlist.
 
 Maintains its own snapshot under `data/snapshots/likes/` so likes-diff state never collides with playlist-diff state. Outputs:
 - `data/likes_enriched.csv` (+ `.json`) — one row per current like, matched or not, so un-liking an old song is mirrored
@@ -411,7 +422,7 @@ All your likes are fetched (no 10,000 cap). If a large share of them suddenly di
 
 Un-liking a song unsaves the Spotify track `sync-likes` saved for it (the playlist sync's match is only a fallback), and nothing is unsaved while another current like still maps to the same Spotify track (a song and its music video, say). An un-like whose Spotify track is unknown is searched once, unless it was searched before without a match or skipped (a video without album), since nothing was saved for it then.
 
-Nothing is written off on errors: a like whose save failed is saved by the next run (without a new search), an unsave that failed is retried, and a failed search skips only that like (five in a row, a rate limit or `Ctrl+C` stop the run, keeping its matches). `sync-likes` exits with code 1 when Spotify refused saves or unsaves or stopped answering while it wrote them.
+Nothing is written off on errors: a like whose save failed is tried again by the next run (no new search, its match data is kept), an unsave that failed is retried, and a failed search skips only that like (five in a row, a rate limit or `Ctrl+C` stop the run, keeping its matches). `sync-likes` exits with code 1 when Spotify refused saves or unsaves or stopped answering while it wrote them, and when `likes_enriched.csv` is open in Excel.
 
 ### Recreated the Spotify playlist? Use `repush`
 
@@ -452,8 +463,12 @@ ytmusic-sync export-yt --all                # Liked Songs + every playlist in yo
 ```
 
 Each export is a JSON file (portable, re-importable) plus a CSV with the usual playlist columns, so
-it also works with **10 Use a CSV export**. Files go to `data/exports/` in the settings folder;
-`--all` writes one dated `backup-<date>` folder.
+it also works with **10 Use a CSV export**. Files go to `data/exports/` in the settings folder, or
+where `--output` says; `--all` always writes one dated `backup-<date>` folder in `data/exports/`.
+
+When YT Music lists fewer tracks than the playlist's own header counts, the export prints a warning
+with both numbers and still exits 0: unavailable tracks are counted but not listed. The JSON keeps
+the header's number as `expected_track_count` (`null` for Liked Songs, where it is not read).
 
 ```bash
 ytmusic-sync import-yt data/exports/<file>.json             # new private playlist, same name
@@ -463,9 +478,12 @@ ytmusic-sync import-yt <ID-or-link> --new-name "My copy"    # copy a playlist di
 
 Imports add tracks by YouTube video ID and skip ones the target already has, so an interrupted
 import can simply be run again (with `--to` and the new playlist's ID, which is printed right after
-it is created). New playlists are private unless you pass `--privacy unlisted|public`. To copy a
-playlist into another YT Music account, export it, switch the login (menu **C** → YT Music login),
-import, then switch back.
+it is created). Unavailable videos are listed at the end (exit code 1) and do not stop the rest. The
+import gives up only when the connection is lost or nothing goes in any more (a full playlist, a
+blocked account): YT Music refused 50 new tracks in a row, or 200 that an earlier import could not
+add either. New playlists are private unless you pass `--privacy unlisted|public`. To copy a playlist
+into another YT Music account, export it, switch the login (menu **C** → YT Music login), import,
+then switch back.
 
 ### Skip filter & debug stats
 

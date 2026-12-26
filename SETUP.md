@@ -199,5 +199,10 @@ ISRC match, which the YT Music API cannot provide.
   - Choose **5 Retry unmatched tracks** (or run `retry-unmatched`) to retry
 
 **Rate limiting**
-→ Built-in delays handle this. If you hit 429 errors, spotipy retries
-  automatically; long pauses save progress so the next run resumes.
+→ Built-in delays handle most of it. The tool waits out a short pause Spotify asks
+  for (up to 2 minutes); a longer one stops the run with progress saved, and the
+  next run resumes.
+
+**"YT Music sent a page that does not hold the data"** or **"HTTP 401"**
+→ The YT Music login has expired, or the playlist is private or deleted. Log in
+  again with `setup-ytmusic` (menu **C** > YT Music login).

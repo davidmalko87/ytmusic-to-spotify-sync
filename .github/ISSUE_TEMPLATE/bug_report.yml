@@ -12,7 +12,7 @@ body:
     attributes:
       label: Tool version
       description: Run `ytmusic-sync --version` (from a git clone, `python playlist_sync.py --version`) and paste the output.
-      placeholder: "ytmusic-to-spotify-sync 0.8.0"
+      placeholder: "ytmusic-to-spotify-sync 0.8.1"
     validations:
       required: true
 

@@ -2,7 +2,7 @@
 Snapshot-based diff engine for playlist state changes.
 Author: David
 Date: 2026-03-22
-Version: 0.1.0
+Version: see playlist_sync/__init__.py
 """
 
 from __future__ import annotations
@@ -29,11 +29,10 @@ def diff_tracks(
     prev_map = {t.fingerprint: t for t in previous}
     curr_map = {t.fingerprint: t for t in current}
 
-    prev_keys = set(prev_map.keys())
-    curr_keys = set(curr_map.keys())
-
+    # Walk the maps, not sets of their keys: a set's order is random per process,
+    # and sync-likes saves the added likes in the order returned here
     return DiffResult(
-        added=[curr_map[k] for k in curr_keys - prev_keys],
-        removed=[prev_map[k] for k in prev_keys - curr_keys],
-        unchanged=[curr_map[k] for k in curr_keys & prev_keys],
+        added=[t for k, t in curr_map.items() if k not in prev_map],
+        removed=[t for k, t in prev_map.items() if k not in curr_map],
+        unchanged=[t for k, t in curr_map.items() if k in prev_map],
     )

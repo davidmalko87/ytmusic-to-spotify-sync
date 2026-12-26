@@ -2,17 +2,22 @@
 Utility functions: text normalization, logging setup.
 Author: David
 Date: 2026-03-22
-Version: 0.1.0
+Version: see playlist_sync/__init__.py
 """
 
 from __future__ import annotations
 
+import contextlib
 import html
 import logging
+import os
 import re
 import sys
 import unicodedata
+import uuid
+from collections.abc import Callable
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
 from playlist_sync.config import LOG_FILE, ensure_home
 
@@ -51,6 +56,29 @@ def setup_logging(verbose: bool = False) -> logging.Logger:
     logger.addHandler(ch)
 
     return logger
+
+
+def write_atomically(path: Path, write: Callable[[Path], object]) -> None:
+    """Let write() fill a temporary file beside path, then put it in path's place.
+
+    A kill, a full disk or a power cut midway leaves the old file whole. Windows
+    refuses to replace a file another program has open; write() then gets path
+    itself, which works unless that program locks it (Excel: PermissionError).
+    """
+    if path.is_symlink():
+        path = path.resolve()  # replacing the link would cut it off from its target
+    # A new name every time: two runs at once must not write or delete one file
+    tmp = path.with_name(f"tmp_{uuid.uuid4().hex[:8]}_{path.name}")
+    try:
+        write(tmp)
+        with tmp.open("rb+") as fh:
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except PermissionError:
+        write(path)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
 
 
 def normalize_text(text: str) -> str:
