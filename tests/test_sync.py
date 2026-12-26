@@ -267,6 +267,23 @@ def test_csv_sync_with_a_bad_cell_stops_before_touching_spotify(
     assert world.playlist == [] and world.match_calls == 0
 
 
+def test_csv_sync_with_an_unquoted_comma_leaves_the_playlist_alone(
+    world: FakeWorld, home: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    export = home / "songs.csv"
+    lines = ["title,artist,trackId", *(f"Song {n},Artist {n},vid{n:08d}" for n in range(1, 8))]
+    export.write_text("\n".join(lines), encoding="utf-8")
+    sync(from_csv=str(export))
+    before = list(world.playlist)
+    # Directly below the header it used to shift every column: seven songs looked removed
+    lines.insert(1, "Hello, World,Adele,vid00000008")
+    export.write_text("\n".join(lines), encoding="utf-8")
+    with pytest.raises(SystemExit) as stop:
+        sync(from_csv=str(export))
+    assert stop.value.code == 1 and "songs.csv, row 2: 4 cells" in capsys.readouterr().out
+    assert len(before) == 7 and world.playlist == before and world.removed == []
+
+
 def test_csv_sync_with_missing_source_csv_names_the_path(
     world: FakeWorld, home: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:

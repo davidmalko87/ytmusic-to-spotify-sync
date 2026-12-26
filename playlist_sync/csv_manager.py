@@ -7,6 +7,8 @@ Version: see playlist_sync/__init__.py
 
 from __future__ import annotations
 
+import contextlib
+import csv
 import json
 import logging
 from datetime import datetime
@@ -78,11 +80,31 @@ class CsvFormatError(ValueError):
     """A CSV cell the tool cannot read; the message names the file, row and value."""
 
 
+def refuse_extra_cells(path: Path, sep: str) -> None:
+    """Raise CsvFormatError for the first row with more cells than the header.
+
+    Usually a cell that contains the separator lacks its quotes, and every cell
+    after it would be read into the wrong column.
+    """
+    with path.open(encoding="utf-8-sig", errors="replace", newline="") as fh:
+        # Numbered like in a spreadsheet: a blank line is a row, a line break in quotes is not
+        rows = enumerate(csv.reader(fh, delimiter=sep), start=1)
+        with contextlib.suppress(csv.Error):  # reported by the code that loads the file
+            # The header is the first line that is not blank
+            width = next((len(row) for _, row in rows if "".join(row).strip()), 0)
+            for number, row in rows:
+                if len(row) > width:
+                    message = (f"{path.name}, row {number}: {len(row)} cells, but the header has "
+                               f"{width}. A cell that contains '{sep}' needs quotes around it")
+                    logger.debug("Cannot read %s: %s", path, message)  # the caller prints it
+                    raise CsvFormatError(message)
+
+
 REQUIRED_COLUMNS = ("title", "artist")
 
 
 def _tracks_from_csv(path: Path) -> list[Track]:
-    """Parse every row; a bad cell becomes a CsvFormatError that names its row."""
+    """Parse every row; a bad or an extra cell becomes a CsvFormatError that names its row."""
     try:
         # Excel saves CSVs with ';' in many locales; ',' would read one big column
         with path.open(encoding="utf-8-sig", errors="replace") as fh:
@@ -93,12 +115,16 @@ def _tracks_from_csv(path: Path) -> list[Track]:
         raise CsvFormatError(f"{path.name} is not a UTF-8 CSV ({e}); save it again as "
                              "'CSV UTF-8' and run the command again") from e
     except (pd.errors.ParserError, pd.errors.EmptyDataError) as e:
+        refuse_extra_cells(path, sep)  # the message of pandas may name a later row
         raise CsvFormatError(f"{path.name} is not a readable CSV ({e})") from e
     missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
     if missing:
         found = ", ".join(map(str, df.columns)) or "none"
         raise CsvFormatError(f"{path.name} has no {' or '.join(missing)} column "
                              f"(columns found: {found})")
+    # pandas lets extra cells in the first data row pass: it takes the first cell of
+    # every row for a row label, so all tracks change and a repeated sync removes them
+    refuse_extra_cells(path, sep)
     tracks: list[Track] = []
     # Spreadsheet numbering: row 1 is the header, so the first track is row 2
     for row_number, (_, row) in enumerate(df.iterrows(), start=2):

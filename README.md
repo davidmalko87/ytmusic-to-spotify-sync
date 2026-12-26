@@ -156,7 +156,7 @@ ytmusic-sync              # or, from a clone: python playlist_sync.py
 
 ```
 ==================================================================
-  YT Music -> Spotify Sync   v0.8.1
+  YT Music -> Spotify Sync   v0.8.2
 ==================================================================
   Settings folder: C:\Users\you\ytmusic-to-spotify-sync
 
@@ -239,9 +239,10 @@ ytmusic-sync status                        # settings folder, match rate, snapsh
 
 CSV exports (`import-csv`, `sync --from-csv`) need a `title` and an `artist` column; `album`,
 `duration` (seconds or `m:ss`), `isrc`, `trackId` and `platform` are used when present. Files
-Excel saved with `;` as the separator are read as such. Save the file as "CSV UTF-8": another
-encoding, a missing column or a bad cell stops the command with the file and row named, before
-anything is changed.
+Excel saved with `;` as the separator are read as such. Save the file as "CSV UTF-8", and put
+quotes around a cell that contains the separator (`"Hello, World",Adele`). Another encoding, a
+missing column, a bad cell or a row with more cells than the header stops the command before
+anything is changed. The message names the file and, for a bad cell or row, the row number.
 
 All commands accept `--verbose` / `-v` (before the command) for debug-level log output, e.g.
 `ytmusic-sync -v sync`. For cron/Jenkins, set `PLAYLIST_SYNC_HOME` so the job always uses the same
@@ -296,17 +297,25 @@ same-title songs by other artists, other songs by the same artist and much longe
 - the title must be at least 60 % similar (version suffixes such as ` - 2015 Remaster` or
   `(Live)` are ignored for this). When only one of the two titles names another version
   (` - Extended Remix`, `(Part 2)`, `(Live)`), or they name different ones, the match gets a
-  confidence below 0.75; remaster, mono, edition and radio-edit notes do not count. The best
-  candidate is chosen first, so this flag never lets another version win;
+  confidence below 0.75; remaster, mono, edition and radio-edit notes do not count;
 - when both durations are known, they may differ by 15 s at most;
 - one of the track's artists must be at least 60 % similar to one of the Spotify artists. An
   artist written in another alphabet (`Zemfira` / `Земфира`) still passes when the title is
   near-identical and the durations are within 5 s, with a confidence below 0.75. Two different
   names in the same alphabet are rejected, even for a same-length cover.
 
-The checks compare text and length, not recordings: a sequel with a near-identical title by the
-same artist (`The Unforgiven II` / `The Unforgiven`, 9 s apart) can still pass when the right
-track is missing from Spotify's results.
+The candidate with the highest score wins. A similar title by the same artist often reaches the
+maximum too, when the lengths are within 5 s or unknown. Equal scores go to the closer title
+without its version note, so a live take of the right song comes before another song. Then they go
+to the candidate that is not another version, to the closer title and artist as written, and to the
+closer known length. Only after that Spotify's order counts, so the exact title wins even when a
+similar one is listed first.
+
+The checks compare text and length, not recordings. A sequel with a near-identical title by the
+same artist (`The Unforgiven II` / `The Unforgiven`, 9 s apart) can still win when the right track
+is missing from Spotify's results, when only the sequel is within 5 s of the wanted length, or when
+the right one has a longer note in its title (` - Remastered 2021`). Such a match is not listed in
+`review.csv`. A live take can win over a remaster with a long note, too, but it is listed there.
 
 Fuzzy matches (passes 2 and 3) below confidence 0.75 are still added to Spotify and also listed
 in `data/review.csv`, lowest first, with both links, so you can check them by hand. The file is
@@ -483,7 +492,7 @@ import gives up only when the connection is lost or nothing goes in any more (a 
 blocked account): YT Music refused 50 new tracks in a row, or 200 that an earlier import could not
 add either. New playlists are private unless you pass `--privacy unlisted|public`. To copy a playlist
 into another YT Music account, export it, switch the login (menu **C** → YT Music login), import,
-then switch back.
+then switch back. A CSV row with more cells than the header stops the import before it starts.
 
 ### Skip filter & debug stats
 

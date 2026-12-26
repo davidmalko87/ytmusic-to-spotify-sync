@@ -23,6 +23,7 @@ from datetime import datetime
 from pathlib import Path
 
 from playlist_sync import config as cfg
+from playlist_sync.csv_manager import refuse_extra_cells
 from playlist_sync.models import Track
 from playlist_sync.utils import write_atomically
 from playlist_sync.ytmusic_client import (
@@ -224,6 +225,8 @@ def read_import_file(path: Path) -> tuple[str, list[dict[str, object]]]:
             first_line = fh.readline()
             fh.seek(0)
             delimiter = ";" if first_line.count(";") > first_line.count(",") else ","
+            # DictReader lets extra cells pass: the video ID moves to another column, unnoticed
+            refuse_extra_cells(path, delimiter)
             try:
                 return path.stem, list(csv.DictReader(fh, delimiter=delimiter))
             except csv.Error as e:

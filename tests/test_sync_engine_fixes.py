@@ -572,6 +572,87 @@ def test_the_review_cap_does_not_let_a_live_take_win(monkeypatch) -> None:
     assert result.spotify_uri == right["uri"]
 
 
+@pytest.mark.parametrize("title,seconds,similar", [
+    ("Midnight Train", 0, cand("Midnight Train Home", ["Band"], 244)),  # CSV without durations
+    ("The Unforgiven", 0, cand("The Unforgiven II", ["Band"], 396)),
+    ("Chapter 2", 200, cand("Chapter 1", ["Band"], 203)),
+    ("Midnight Train", 200, cand("Midnight Train (Live)", ["Band"], 204)),
+    ("Midnight Train", 200, cand("Midnight Train", ["Bands"], 200)),  # another artist's
+])
+def test_the_exact_track_beats_a_similar_one_listed_first(
+        title: str, seconds: float, similar: dict, monkeypatch) -> None:
+    track = Track(title=title, artist="Band", duration=seconds)
+    right = cand(title, ["Band"], 200)
+    result = best(track, [similar, right], monkeypatch)
+    assert result.spotify_uri == right["uri"] and result.confidence == 1.0
+
+
+@pytest.mark.parametrize("title,first,right", [
+    # Equal similarity ("acoustic" and "remaster" have eight letters each): no other version
+    ("Song", cand("Song - Acoustic", ["Band"], 200), cand("Song - Remaster", ["Band"], 204)),
+    ("Song (Radio Edit)", cand("Song - Acoustic (Radio Edit)", ["Band"], 200),
+     cand("Song - Remaster", ["Band"], 200)),
+    # Both at the maximum score, the wrong part with the closer title
+    ("Shine On You Crazy Diamond (Pts. 1-5)",
+     cand("Shine On You Crazy Diamond (Pts. 6-9)", ["Band"], 200),
+     cand("Shine On You Crazy Diamond (Pts. 1-5) - 2011 Remaster", ["Band"], 200)),
+    # The same title for the search: the closer one as written
+    ("Song (Radio Edit)", cand("Song", ["Band"], 200), cand("Song (Radio Edit)", ["Band"], 204)),
+    # The same title: the closer length, and a length that is known
+    ("Song", cand("Song", ["Band"], 204), cand("SONG", ["Band"], 201)),
+    ("Song", cand("Song", ["Band"], 0), cand("SONG", ["Band"], 204)),
+])
+def test_equal_scores_are_decided_by_version_then_title_then_length(
+        title: str, first: dict, right: dict, monkeypatch) -> None:
+    track = Track(title=title, artist="Band", duration=200.0)
+    assert best(track, [first, right], monkeypatch).spotify_uri == right["uri"]
+    assert best(track, [right, first], monkeypatch).spotify_uri == right["uri"]
+
+
+@pytest.mark.parametrize("title,seconds,right,other,flagged", [
+    ("Another Brick in the Wall, Pt. 2", 0, "Another Brick in the Wall, Pt. 2 - 2011 Remaster",
+     "Another Brick in the Wall, Pt. 1", False),
+    ("Goldberg Variations, BWV 988: Variation 1", 45,
+     "Goldberg Variations, BWV 988: Variation 1 - Remastered",
+     "Goldberg Variations, BWV 988: Variation 2", False),
+    ("Symphony No. 5 in C Minor, Op. 67: I. Allegro con brio", 0,
+     "Symphony No. 5 in C Minor, Op. 67: I. Allegro con brio - Remastered",
+     "Symphony No. 5 in C Minor, Op. 67: IV. Allegro", False),
+    ("Midnight Train", 0, "Midnight Train - Live", "Midnight Train Home", True),
+    ("The Unforgiven", 0, "The Unforgiven (Live)", "The Unforgiven II", True),
+])
+def test_version_note_does_not_let_another_song_win(
+        title: str, seconds: float, right: str, other: str, flagged: bool, monkeypatch) -> None:
+    """Both reach the maximum score. A live take of the right song goes to review.csv."""
+    track = Track(title=title, artist="Band", duration=seconds)
+    good, bad = cand(right, ["Band"], seconds or 200), cand(other, ["Band"], (seconds or 200) + 3)
+    for results in ([good, bad], [bad, good]):
+        result = best(track, results, monkeypatch)
+        assert result.spotify_uri == good["uri"]
+        assert (result.confidence < cfg.REVIEW_CONFIDENCE) is flagged
+
+
+def test_spotify_order_decides_between_two_equal_candidates(monkeypatch) -> None:
+    track = Track(title="Song", artist="Band")  # length unknown: 230 s is not further off
+    for first, second in (("Song", "SONG"), ("SONG", "Song")):
+        candidates = [cand(first, ["Band"], 230), cand(second, ["Band"], 200)]
+        assert best(track, candidates, monkeypatch).spotify_uri == candidates[0]["uri"]
+
+
+@pytest.mark.parametrize("other,right", [
+    # Both by the artist in the other alphabet, both capped below 0.75
+    (cand("Полковник - Live", ["Bi-2"], 291), cand("Полковник", ["Bi-2"], 290)),
+    # The cap keeps a namesake behind the artist as written
+    (cand("Полковник", ["DJ-2"], 290), cand("Полковник (Remastered 2019)", ["Би-2"], 290)),
+])
+def test_ranking_with_an_artist_in_another_alphabet(other: dict, right: dict,
+                                                    monkeypatch) -> None:
+    track = Track(title="Полковник", artist="Би-2", duration=290.0)
+    result = best(track, [other, right], monkeypatch)
+    assert result.spotify_uri == right["uri"]
+    assert (result.confidence < cfg.REVIEW_CONFIDENCE) is (right["artists"][0]["name"] == "Bi-2")
+
+
 @pytest.mark.parametrize("name", ["Help! - Remastered Version", "Help! - 2009 Digital Remaster",
                                   "Help! - Mono / Remastered"])
 def test_remaster_notes_are_not_sent_to_review(name: str, monkeypatch) -> None:

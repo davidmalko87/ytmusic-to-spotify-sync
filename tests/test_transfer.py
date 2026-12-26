@@ -246,6 +246,20 @@ def test_import_reads_bom_json_and_semicolon_csv(yt: FakeYT, home: Path) -> None
     assert ids == ["abcdefghijk"] and without == 0
 
 
+def test_import_stops_at_a_csv_row_with_more_cells_than_the_header(
+    yt: FakeYT, home: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = home / "songs.csv"
+    source.write_text("title,artist,trackId\nB,C,vid00000001\nHello, World,Adele,vid00000002\n",
+                      encoding="utf-8")
+    args = argparse.Namespace(command="import-yt", verbose=False, source=str(source), to=None,
+                              new_name=None, privacy="private", dry_run=False)
+    with pytest.raises(SystemExit) as stop:  # it left the track out: "no YouTube video ID"
+        cli.dispatch(args)
+    assert stop.value.code == 1 and "songs.csv, row 3: 4 cells" in capsys.readouterr().out
+    assert yt.created == [] and yt.add_calls == []
+
+
 def vids(*numbers: int) -> list[str]:
     return [f"vid{n:08d}" for n in numbers]
 
