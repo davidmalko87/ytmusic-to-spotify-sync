@@ -2,7 +2,7 @@
 Multi-pass track matcher: YT Music -> Spotify.
 Author: David
 Date: 2026-03-22
-Version: 0.8.0
+Version: see playlist_sync/__init__.py
 
 Matching strategy (in order of reliability):
   1. ISRC match -- search Spotify by ISRC code
@@ -123,22 +123,23 @@ def _other_alphabet(source_artist: str, candidate: dict) -> bool:
     return bool(source) and bool(target) and not source & target
 
 
-# Suffixes that name the same recording; anything else stripped to pass the
-# title check (Remix, Part 2, Live, Acoustic) may be another version
+# Suffix words that name the same recording; any other suffix only one of the
+# titles has (Remix, Part 2, Live, Acoustic) may be another version
 _SAME_RECORDING_RE = re.compile(
     r"\b(?:digital(?:ly)?|remaster(?:ed)?|version|edition|deluxe|mono|stereo|radio|edit|single"
     r"|album|original|mix|\d{4})\b|[-–()\[\]\s.,/&+:]"
 )
 
 
-def _only_bare_title_passes(source_title: str, candidate: dict) -> bool:
-    """The title passed only once a non-remaster version suffix was stripped."""
+def _other_version(source_title: str, candidate: dict) -> bool:
+    """The titles agree except for a suffix that names another version on one side."""
     source = normalize_text(source_title)
     name = normalize_text(candidate.get("name", ""))
-    if _similarity(source, name) >= MIN_TITLE_SIMILARITY:
-        return False
-    stripped = source[len(_bare_title(source)):] + name[len(_bare_title(name)):]
-    return bool(_SAME_RECORDING_RE.sub("", stripped))
+    bare_source, bare_name = _bare_title(source), _bare_title(name)
+    if _similarity(bare_source, bare_name) < MIN_TITLE_SIMILARITY:
+        return False  # what follows the dash is no version note ("Artist - Song")
+    return (_SAME_RECORDING_RE.sub("", source[len(bare_source):])
+            != _SAME_RECORDING_RE.sub("", name[len(bare_name):]))
 
 
 def _guard(track: Track, candidate: dict) -> str:
@@ -155,9 +156,9 @@ def _guard(track: Track, candidate: dict) -> str:
     if diff_sec > DURATION_MAX_DIFF_SEC:
         return "reject"
     if _artist_similarity(track.artist, candidate) >= MIN_ARTIST_SIMILARITY:
-        # A remix or "Part 2" passes only through the suffix-free comparison:
-        # accept it, but list it for a manual check
-        return "review_title" if _only_bare_title_passes(track.title, candidate) else "ok"
+        # A remix, a live take or "Part 2" of the right song: accept it, but
+        # list it for a manual check
+        return "review_title" if _other_version(track.title, candidate) else "ok"
     # Artist names in different alphabets (Cyrillic vs Latin): only an exact
     # title with a matching duration gets through, and it goes to review.csv
     if known and diff_sec <= DURATION_TOLERANCE_SEC and \
@@ -202,8 +203,8 @@ def _best_candidate(
             score = min(score, REVIEW_CONFIDENCE - 0.01)
         if score > best_score:
             best_score, best_candidate, best_verdict = score, candidate, verdict
-    # A suffix-only title match is flagged after the ranking, so the cap never
-    # lets another version (a live take) beat the right one
+    # Another version is flagged after the ranking, so the cap never lets it (a
+    # live take, say) beat the right one
     if best_verdict == "review_title":
         best_score = min(best_score, REVIEW_CONFIDENCE - 0.01)
     return best_candidate, best_score

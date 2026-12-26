@@ -3,7 +3,7 @@
 Playlist Sync -- YT Music -> Spotify playlist sync with enrichment.
 Author: David
 Date: 2026-03-22
-Version: 0.1.0
+Version: see playlist_sync/__init__.py
 
 Usage:
     python playlist_sync.py                     # Interactive menu

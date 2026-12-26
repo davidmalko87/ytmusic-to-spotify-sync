@@ -2,7 +2,7 @@
 Interactive menu and guided setup wizard.
 Author: David Malko
 Date: 2026-10-18
-Version: 0.8.0
+Version: see playlist_sync/__init__.py
 
 The menu shows what is set up and what to do next, and asks for every value
 the tool needs (YT Music login, both playlists, Spotify app keys, Last.fm key)
@@ -46,6 +46,7 @@ from playlist_sync.utils import setup_logging
 from playlist_sync.ytmusic_client import (
     get_playlist_info,
     list_library_playlists,
+    read_snapshot,
     setup_browser_auth,
 )
 
@@ -981,17 +982,16 @@ def pending_tracks() -> int | None:
         return None
     try:
         rows = read_enriched_csv(cfg.ENRICHED_CSV)
-        snapshot = json.loads((cfg.SNAPSHOTS_DIR / "latest.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        return 0
+    snapshot = read_snapshot(cfg.SNAPSHOTS_DIR, "snapshot_*.json", warn=False)
+    if snapshot is None:
         return 0
     searched = {t.fingerprint for t in rows
                 if t.has_spotify_match or t.match_attempted or t.skip_reason}
     if not searched:
         return None  # e.g. only a Last.fm run so far: no Spotify sync yet
-    snapshot_fps = {f"ytmusic:{t['trackId']}" if t.get("trackId")
-                    else f"ytmusic:{t.get('title', '')}:{t.get('artist', '')}".lower()
-                    for t in snapshot.get("tracks", [])}
-    return len(snapshot_fps - searched)
+    return len({t.fingerprint for t in snapshot[1]} - searched)
 
 
 def action_preview() -> None:

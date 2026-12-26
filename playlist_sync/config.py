@@ -2,7 +2,7 @@
 Configuration and environment variable loading.
 Author: David
 Date: 2026-03-22
-Version: 0.8.0
+Version: see playlist_sync/__init__.py
 """
 
 from __future__ import annotations
@@ -203,7 +203,12 @@ def load_config() -> dict[str, str]:
     .env are reduced to their IDs, so both forms work.
     """
     if ENV_FILE.exists():
-        for key, value in dotenv_values(ENV_FILE).items():
+        try:
+            settings = dotenv_values(ENV_FILE)
+        except UnicodeDecodeError:  # e.g. written with '>' in Windows PowerShell
+            print(f"Error: {ENV_FILE} is not a UTF-8 text file. Save it again as UTF-8.")
+            sys.exit(1)
+        for key, value in settings.items():
             if value is not None and key not in _PROCESS_ENV_KEYS:
                 os.environ[key] = value
 

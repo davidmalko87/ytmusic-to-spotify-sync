@@ -2,14 +2,13 @@
 CLI interface with argparse subcommands; the interactive menu lives in menu.py.
 Author: David
 Date: 2026-03-22
-Version: 0.8.0
+Version: see playlist_sync/__init__.py
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
-import os
 import sys
 from pathlib import Path
 
@@ -66,6 +65,8 @@ from playlist_sync.enricher import (
     enrich_with_audio_features,
     lastfm_artist_tag_candidates,
     lastfm_track_candidates,
+    mark_synced,
+    reuse_playlist_match,
 )
 from playlist_sync.matcher import match_track
 from playlist_sync.models import Track
@@ -80,9 +81,10 @@ from playlist_sync.spotify_client import (
     remove_saved_tracks,
     remove_tracks_from_playlist,
 )
-from playlist_sync.utils import setup_logging
+from playlist_sync.utils import setup_logging, write_atomically
 from playlist_sync.ytmusic_client import (
     LikedSongsAuthError,
+    YTMusicUnavailable,
     fetch_liked_tracks,
     fetch_playlist_tracks,
     latest_snapshot_playlist_id,
@@ -213,9 +215,23 @@ def _save_match_cache(cache: dict[str, dict]) -> None:
     mid-write must not leave a half-written cache)."""
     import json
     ensure_dirs()
-    tmp = MATCH_CACHE.with_name(MATCH_CACHE.name + ".tmp")
-    tmp.write_text(json.dumps(cache, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, MATCH_CACHE)
+    text = json.dumps(cache, indent=2, ensure_ascii=False)
+    write_atomically(MATCH_CACHE, lambda p: p.write_text(text, encoding="utf-8"))
+
+
+def _cache_unrecorded_run(cache: dict[str, dict], removed: list[Track]) -> None:
+    """Save the match cache of a run whose CSV was locked: only the cache knows what it did.
+
+    Every match counts as not pushed, because 'repush --replace' or a new Spotify
+    playlist can drop it before the next sync, which then looks into the playlist
+    and adds only what is missing. The same goes for the removed tracks: the
+    locked CSV still lists them, so one that returns to YT Music would look synced.
+    """
+    for t in removed:
+        cache[t.fingerprint] = {"matched": True, "spotify_uri": t.spotify_uri}
+    for entry in cache.values():
+        entry["pushed"] = False
+    _save_match_cache(cache)
 
 
 def _recorded_source() -> str | None:
@@ -228,15 +244,28 @@ def _recorded_source() -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _write_synced_csv(rows: list[Track], snapshot_id: str) -> None:
+def _write_synced_csv(rows: list[Track], snapshot_id: str) -> bool:
     """Write the enriched CSV and record which source its rows belong to.
 
     The record is only updated when the CSV really was written: a locked CSV
     still holds the old source's rows, and removals are computed from them.
+    Returns False then; the caller must not report the CSV as up to date.
     """
     import json
-    if write_enriched_csv(rows):
-        ENRICHED_SOURCE.write_text(json.dumps({"snapshot_id": snapshot_id}), encoding="utf-8")
+    if not write_enriched_csv(rows):
+        return False
+    record = json.dumps({"snapshot_id": snapshot_id})
+    write_atomically(ENRICHED_SOURCE, lambda p: p.write_text(record, encoding="utf-8"))
+    return True
+
+
+def _update_enriched_csv(rows: list[Track], command: str) -> None:
+    """Write the enriched CSV for a command other than sync; exit 1 when it is locked."""
+    if not write_enriched_csv(rows):
+        print(f"Error: {ENRICHED_CSV.name} is open in another program, so it was not updated.")
+        print(f"Close it and run '{cli_command()} {command}' again.")
+        sys.exit(1)
+    print(f"Enriched CSV updated: {ENRICHED_CSV}")
 
 
 def _missing_from_playlist(sp: object, config: dict[str, str], uris: list[str]) -> list[str]:
@@ -427,6 +456,9 @@ def cmd_import_csv(args: argparse.Namespace) -> None:
             print(f"  {t.title} -- {t.artist}")
         if len(tracks) > 5:
             print(f"  ... and {len(tracks) - 5} more")
+        if ENRICHED_CSV.exists() and not getattr(args, "force", False):
+            print(f"Note: {ENRICHED_CSV.name} already holds sync data, so the real import "
+                  "needs --force (the old data is archived).")
         return
 
     if ENRICHED_CSV.exists():
@@ -557,8 +589,10 @@ def cmd_sync(args: argparse.Namespace) -> None:
     same_source = recorded == snapshot_id if recorded is not None else previous is not None
     # Without a record the CSV may still hold another source's rows (a 0.7
     # install switched by hand, then 'snapshot'): only rows this source's
-    # snapshot also lists count as removed, as 0.7's diff did
-    listed = None if recorded is not None else {t.fingerprint for t in previous or []}
+    # snapshot also lists count as removed, as 0.7's diff did (YT Music rows
+    # only: an imported CSV of another platform shares no IDs with the source)
+    listed = None if recorded is not None else {
+        t.fingerprint for t in previous or [] if t.platform == "ytmusic"}
     current_fps = {t.fingerprint for t in current}
     gone: list[Track] = [
         t for fp, t in existing_map.items()
@@ -575,11 +609,14 @@ def cmd_sync(args: argparse.Namespace) -> None:
     previously_failed: list[Track] = []   # tracks where matcher already gave up
     unmatched_tracks: list[Track] = []    # searched this run, no match (rows_to_keep needs it early)
     deferred = 0                          # tracks left for a later run by --limit
+    csv_locked = f"{ENRICHED_CSV.name} is open in another program; close it and sync again"
 
     retry_unmatched_now = getattr(args, "retry_unmatched", False)
 
     for track in current:
         fp = track.fingerprint
+        if fp in existing_map:
+            existing_map[fp].lead_artist = track.lead_artist  # the CSV does not hold it
         if fp in existing_map and existing_map[fp].has_spotify_match:
             enriched = existing_map[fp]
             enriched.last_synced = track.last_synced or enriched.last_synced
@@ -620,7 +657,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
 
     if skipped_tracks:
         print(f"Skipped {len(skipped_tracks)} track(s) with no album metadata "
-              f"(YouTube uploads / fan edits) — written to skipped.csv")
+              "(YouTube uploads / fan edits)")
     if previously_failed:
         print(f"Skipping {len(previously_failed)} previously-unmatched track(s) "
               f"(use 'retry-unmatched' or 'sync --retry-unmatched' to retry).")
@@ -643,6 +680,24 @@ def cmd_sync(args: argparse.Namespace) -> None:
                 seen.add(t.fingerprint)
         return rows
 
+    def write_reports() -> None:
+        """Rewrite unmatched.csv and skipped.csv; one with nothing left to list is removed."""
+        # unmatched.csv reflects every track currently without a Spotify
+        # match - both the freshly-failed batch and the long-tail of
+        # previously-failed tracks - so the user always sees the full
+        # backlog and can retry it with `retry-unmatched`.
+        all_unmatched = unmatched_tracks + previously_failed
+        if all_unmatched:
+            write_unmatched_csv(all_unmatched)
+            print(f"Unmatched tracks saved: {UNMATCHED_CSV} ({len(all_unmatched)} total)")
+        else:
+            remove_report(UNMATCHED_CSV)
+        if skipped_tracks:
+            write_skipped_csv(skipped_tracks)
+            print(f"Skipped tracks saved: {SKIPPED_CSV}")
+        else:
+            remove_report(SKIPPED_CSV)
+
     # Check if any matched tracks still need enrichment (backfill)
     needs_enrichment = any(
         not t.popularity or not t.artist_genres or not t.lastfm_playcount or not t.artist_tags
@@ -655,10 +710,18 @@ def cmd_sync(args: argparse.Namespace) -> None:
     if already_matched and not args.dry_run:
         lastfm_key = config.get("LASTFM_API_KEY", "")
         if not is_unset(lastfm_key) and needs_enrichment:
-            print("\nFetching Last.fm track data...")
-            backfill_lastfm_data(lastfm_key, already_matched)
-            print("Fetching Last.fm artist tags...")
-            backfill_lastfm_artist_tags(lastfm_key, already_matched)
+            try:
+                print("\nFetching Last.fm track data...")
+                backfill_lastfm_data(lastfm_key, already_matched)
+                print("Fetching Last.fm artist tags...")
+                backfill_lastfm_artist_tags(lastfm_key, already_matched)
+            except KeyboardInterrupt:
+                print("\n\nStopped before anything was changed on Spotify. Last.fm's answers "
+                      "so far are kept.")
+                print(f"Sync again any time to continue: {cli_command()} sync")
+                if _write_synced_csv(rows_to_keep(removed=gone), snapshot_id):
+                    print(f"Enriched CSV saved: {ENRICHED_CSV}")
+                return
 
     # Matches an earlier interrupted run found but never pushed. They may already
     # be marked matched in the CSV, so they are taken from the cache directly.
@@ -674,11 +737,17 @@ def cmd_sync(args: argparse.Namespace) -> None:
 
     if not needs_matching and not gone and not needs_enrichment and not restored_unpushed:
         # Still save if we just enriched
+        csv_written = True
         if not args.dry_run:
-            _write_synced_csv(rows_to_keep(), snapshot_id)
-            print(f"Enriched CSV updated: {ENRICHED_CSV}")
+            csv_written = _write_synced_csv(rows_to_keep(), snapshot_id)
+            if csv_written:
+                print(f"Enriched CSV updated: {ENRICHED_CSV}")
+            write_reports()
             save_snapshot(current, snapshot_id)
         print("Nothing new to match.")
+        if not csv_written:
+            print(f"\nSync finished with errors: {csv_locked}.")
+            sys.exit(1)
         return
 
     # Step 6: Match new tracks (with resume support)
@@ -693,6 +762,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
             fp = track.fingerprint
             if fp in match_cache:
                 cached = match_cache[fp]
+                track.match_attempted = True  # by the run that cached it
                 if cached.get("matched"):
                     from playlist_sync.models import MatchResult
                     result = MatchResult(
@@ -781,16 +851,17 @@ def cmd_sync(args: argparse.Namespace) -> None:
             except (RateLimitError, KeyboardInterrupt, SearchUnavailable) as e:
                 matched_so_far = len(matched_results)
                 searched = sum(1 for t in to_search if t.match_attempted)
+                kept = "Dry run, nothing was saved" if args.dry_run else "Progress saved"
                 if isinstance(e, RateLimitError):
                     hrs = e.retry_after / 3600
-                    print(f"\n\nRate limited by Spotify! Progress saved ({matched_so_far} matched).")
+                    print(f"\n\nRate limited by Spotify! {kept} ({matched_so_far} matched).")
                     print(f"Wait ~{hrs:.1f}h, then sync again: {cli_command()} sync")
                 elif isinstance(e, SearchUnavailable):
                     print(f"\n\nSpotify is not answering searches ({e}). "
-                          f"Progress saved ({matched_so_far} matched).")
+                          f"{kept} ({matched_so_far} matched).")
                     print(f"Sync again later to continue: {cli_command()} sync")
                 else:
-                    print(f"\n\nStopped. Progress saved ({matched_so_far} matched).")
+                    print(f"\n\nStopped. {kept} ({matched_so_far} matched).")
                     print(f"Sync again any time to continue: {cli_command()} sync")
                 print(f"Still to search: {len(to_search) - searched} tracks. "
                       "They are picked up automatically next time.")
@@ -810,7 +881,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
                                 SpotifyBaseException) as push_error:
                             print(f"\nCould not add them to Spotify now ({push_error}); "
                                   "the next sync adds the rest.")
-                    elif matched_results:
+                    elif matched_results and not args.dry_run:
                         print(f"The {len(matched_results)} new match(es) are added to Spotify "
                               "by the next sync.")
                 finally:
@@ -819,8 +890,10 @@ def cmd_sync(args: argparse.Namespace) -> None:
                     # run must still see them
                     if not args.dry_run:
                         _save_match_cache(match_cache)
-                        _write_synced_csv(rows_to_keep(removed=gone), snapshot_id)
-                        print(f"Enriched CSV saved: {ENRICHED_CSV}")
+                        if _write_synced_csv(rows_to_keep(removed=gone), snapshot_id):
+                            print(f"Enriched CSV saved: {ENRICHED_CSV}")
+                        else:
+                            _cache_unrecorded_run(match_cache, removed=[])
                 return
 
         print(f"Matched: {len(matched_results)}, Unmatched: {len(unmatched_tracks)}")
@@ -835,13 +908,19 @@ def cmd_sync(args: argparse.Namespace) -> None:
         # already_matched now holds every current entry with a Spotify match
         still_wanted = {t.spotify_uri for t in already_matched if t.spotify_uri}
         removal_failed = not _remove_deleted(sp, config, gone, still_wanted, args.dry_run)
-    except (RateLimitError, requests.exceptions.RequestException, SpotifyBaseException) as e:
-        print(f"\nSpotify stopped accepting changes ({e}). Nothing is lost: the next sync "
+    except (RateLimitError, requests.exceptions.RequestException, SpotifyBaseException,
+            KeyboardInterrupt) as e:
+        reason = ("Stopped" if isinstance(e, KeyboardInterrupt)
+                  else f"Spotify stopped accepting changes ({e})")
+        print(f"\n{reason}. Nothing is lost: the next sync "
               "adds the matched tracks and applies the removals.")
         if not args.dry_run:
             _save_match_cache(match_cache)
-            _write_synced_csv(rows_to_keep(removed=_still_in_playlist(sp, config, gone)),
-                              snapshot_id)
+            if not _write_synced_csv(rows_to_keep(removed=_still_in_playlist(sp, config, gone)),
+                                     snapshot_id):
+                _cache_unrecorded_run(match_cache, removed=gone)
+        if isinstance(e, KeyboardInterrupt):
+            return
         # Exit 1 lets cron/Jenkins notice; the menu catches SystemExit
         sys.exit(1)
 
@@ -851,32 +930,38 @@ def cmd_sync(args: argparse.Namespace) -> None:
 
     # Step 8: Backfill Spotify metadata, genres, and audio features
     if already_matched and not args.dry_run:
-        # Enrichment only: a long rate limit or a dropped connection here must
-        # not cost the CSV, snapshot and cache writes below
+        # Enrichment only: a long rate limit, a dropped connection or Ctrl+C here
+        # must not cost the CSV, snapshot and cache writes below
         try:
-            print("\nBackfilling Spotify metadata...")
-            backfill_track_metadata(sp, already_matched)
-            print("Fetching artist genres...")
-            backfill_artist_genres(sp, already_matched)
-            print("Fetching audio features...")
-            enrich_with_audio_features(sp, already_matched)
-        except (RateLimitError, requests.exceptions.RequestException, SpotifyBaseException) as e:
-            logger.warning("Spotify enrichment stopped: %s", e)
-            print(f"Spotify stopped answering during the metadata backfill ({e}); "
-                  "the next sync fetches the rest.")
+            try:
+                print("\nBackfilling Spotify metadata...")
+                backfill_track_metadata(sp, already_matched)
+                print("Fetching artist genres...")
+                backfill_artist_genres(sp, already_matched)
+                print("Fetching audio features...")
+                enrich_with_audio_features(sp, already_matched)
+            except (RateLimitError, requests.exceptions.RequestException,
+                    SpotifyBaseException) as e:
+                logger.warning("Spotify enrichment stopped: %s", e)
+                print(f"Spotify stopped answering during the metadata backfill ({e}); "
+                      "the next sync fetches the rest.")
 
-        # Last.fm enrichment for newly matched tracks (already_matched from
-        # previous runs were enriched in Step 5; this catches new matches)
-        lastfm_key = config.get("LASTFM_API_KEY", "")
-        if not is_unset(lastfm_key):
-            print("Fetching Last.fm track data for new matches...")
-            backfill_lastfm_data(lastfm_key, already_matched)
-            print("Fetching Last.fm artist tags for new matches...")
-            backfill_lastfm_artist_tags(lastfm_key, already_matched)
-        else:
-            print("Skipping Last.fm enrichment (optional - add a key with menu C > Last.fm key)")
+            # Last.fm enrichment for newly matched tracks (already_matched from
+            # previous runs were enriched in Step 5; this catches new matches)
+            lastfm_key = config.get("LASTFM_API_KEY", "")
+            if not is_unset(lastfm_key):
+                print("Fetching Last.fm track data for new matches...")
+                backfill_lastfm_data(lastfm_key, already_matched)
+                print("Fetching Last.fm artist tags for new matches...")
+                backfill_lastfm_artist_tags(lastfm_key, already_matched)
+            else:
+                print("Skipping Last.fm enrichment "
+                      "(optional - add a key with menu C > Last.fm key)")
+        except KeyboardInterrupt:
+            print("\nEnrichment stopped; the next sync fetches the rest. Saving this run...")
 
     # Step 8: Classify tags into primary_genre + mood (no API calls)
+    csv_written = True
     if not args.dry_run:
         # previously_failed tracks must be included in the CSV write so
         # their match_attempted=True flag survives the round-trip; otherwise
@@ -888,8 +973,9 @@ def cmd_sync(args: argparse.Namespace) -> None:
         print("\nClassifying genre and mood from tags...")
         classify_all_tracks(all_tracks)
 
-        _write_synced_csv(all_tracks, snapshot_id)
-        print(f"Enriched CSV updated: {ENRICHED_CSV}")
+        csv_written = _write_synced_csv(all_tracks, snapshot_id)
+        if csv_written:
+            print(f"Enriched CSV updated: {ENRICHED_CSV}")
 
         # Fuzzy matches below REVIEW_CONFIDENCE are pushed, but listed for a manual check
         review = [t for t in all_tracks if t.has_spotify_match
@@ -899,18 +985,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
         if review:
             print(f"Matches worth a check: {REVIEW_CSV} ({len(review)})")
 
-        # unmatched.csv reflects every track currently without a Spotify
-        # match — both the freshly-failed batch and the long-tail of
-        # previously-failed tracks — so the user always sees the full
-        # backlog and can retry it with `retry-unmatched`.
-        all_unmatched = unmatched_tracks + previously_failed
-        if all_unmatched:
-            write_unmatched_csv(all_unmatched)
-            print(f"Unmatched tracks saved: {UNMATCHED_CSV} ({len(all_unmatched)} total)")
-
-        if skipped_tracks:
-            write_skipped_csv(skipped_tracks)
-            print(f"Skipped tracks saved: {SKIPPED_CSV}")
+        write_reports()
 
         save_snapshot(current, snapshot_id)
         print("Snapshot updated.")
@@ -921,13 +996,15 @@ def cmd_sync(args: argparse.Namespace) -> None:
             current=current,
             already_matched=prior_matched,
             matched_results=matched_results,
-            unmatched=all_unmatched,
+            unmatched=unmatched_tracks + previously_failed,
             skipped=skipped_tracks,
             diff=diff,
         )
 
     if not args.dry_run:
-        if fully_pushed:
+        if not csv_written:
+            _cache_unrecorded_run(match_cache, removed=gone)
+        elif fully_pushed:
             _clear_match_cache()
         else:
             _save_match_cache(match_cache)  # keep unpushed matches for the next run
@@ -953,9 +1030,14 @@ def cmd_sync(args: argparse.Namespace) -> None:
         problems.append("some matched tracks were not added to the Spotify playlist")
     if removal_failed:
         problems.append("some tracks removed on YT Music are still on Spotify")
+    if not csv_written:
+        problems.append(csv_locked)
     if problems:
         print(f"\nSync finished with errors: {'; '.join(problems)}.")
-        print(f"Details are in the log. Sync again, or run '{cli_command()} repush'.")
+        if not fully_pushed:
+            print(f"Details are in the log. Sync again, or run '{cli_command()} repush'.")
+        else:
+            print("Details are in the log. The next sync finishes the job.")
         sys.exit(1)
 
     if deferred:
@@ -992,23 +1074,37 @@ def cmd_retry_unmatched(args: argparse.Namespace) -> None:
     sp = get_spotify_client(config)
     _require_editable_playlist(sp, config)
     newly_matched: list[Track] = []
-    still_unmatched: list[Track] = []
-
-    try:
-        for track in tqdm(tracks, desc="Retrying", unit="track"):
+    searched = 0
+    stopped: BaseException | None = None
+    failures_in_a_row = 0
+    for track in tqdm(tracks, desc="Retrying", unit="track"):
+        try:
             result = match_track(sp, track)
-            # Refresh the attempted flag -- we just retried.
-            track.match_attempted = True
-            if result.matched:
-                newly_matched.append(apply_match_to_track(track, result))  # updates the row in place
-            else:
-                still_unmatched.append(track)
-    except (RateLimitError, SearchUnavailable, KeyboardInterrupt) as e:
-        # Nothing is written, so these tracks simply stay unmatched for the next retry
-        reason = "stopped" if isinstance(e, KeyboardInterrupt) else f"Spotify is unavailable ({e})"
-        print(f"\nRetry {reason}; nothing was changed. Run retry-unmatched again later.")
-        return
+        except SearchUnavailable as e:
+            # Not searched: it stays in unmatched.csv; five in a row stop the run
+            failures_in_a_row += 1
+            logger.warning("Search failed for '%s': %s", track.title, e)
+            if failures_in_a_row >= 5:
+                stopped = e
+                break
+            continue
+        except (RateLimitError, KeyboardInterrupt) as e:
+            stopped = e
+            break
+        failures_in_a_row = 0
+        searched += 1
+        # Refresh the attempted flag -- we just retried.
+        track.match_attempted = True
+        if result.matched:
+            newly_matched.append(apply_match_to_track(track, result))  # updates the row in place
 
+    if stopped is not None:
+        reason = ("Stopped" if isinstance(stopped, KeyboardInterrupt)
+                  else f"Spotify is unavailable ({stopped})")
+        print(f"\n{reason}: {searched} of {len(tracks)} tracks were searched. "
+              "Run retry-unmatched again later for the rest.")
+    # Includes the tracks a stop or a failed search left out
+    still_unmatched = [t for t in tracks if not t.has_spotify_match]
     print(f"Newly matched: {len(newly_matched)}, Still unmatched: {len(still_unmatched)}")
 
     if args.dry_run or not newly_matched:
@@ -1017,17 +1113,21 @@ def cmd_retry_unmatched(args: argparse.Namespace) -> None:
     # again; a failed push goes into the match cache as unpushed instead
     pending = {t.fingerprint: {"matched": True, "spotify_uri": t.spotify_uri, "pushed": False}
                for t in newly_matched}
-    try:
-        pushed = _push_and_mark(sp, config, [t.spotify_uri for t in newly_matched], pending,
-                                dry_run=False)
-    except (RateLimitError, requests.exceptions.RequestException, SpotifyBaseException) as e:
-        print(f"\nSpotify stopped accepting changes ({e}).")
-        pushed = False
+    pushed = False
+    if stopped is None:  # after a stop every Spotify call would fail or make the user wait
+        try:
+            pushed = _push_and_mark(sp, config, [t.spotify_uri for t in newly_matched], pending,
+                                    dry_run=False)
+        except KeyboardInterrupt as e:
+            stopped = e
+            print("\nStopped.")
+        except (RateLimitError, requests.exceptions.RequestException, SpotifyBaseException) as e:
+            print(f"\nSpotify stopped accepting changes ({e}).")
     if not pushed:
         cache = _load_match_cache(quiet=True)
         cache.update(pending)
         _save_match_cache(cache)
-    write_enriched_csv(rows)
+    _update_enriched_csv(rows, "retry-unmatched")
 
     if still_unmatched:
         write_unmatched_csv(still_unmatched)
@@ -1036,7 +1136,8 @@ def cmd_retry_unmatched(args: argparse.Namespace) -> None:
         print("All tracks matched!")
     if not pushed:
         print("Matches are saved; the next sync adds the missing ones to Spotify.")
-        sys.exit(1)
+        if stopped is None:
+            sys.exit(1)
 
 
 def cmd_lastfm(args: argparse.Namespace) -> None:
@@ -1061,6 +1162,10 @@ def cmd_lastfm(args: argparse.Namespace) -> None:
     if ENRICHED_CSV.exists():
         tracks = read_enriched_csv()
         print(f"Loaded {len(tracks)} tracks from enriched CSV")
+        # Only the snapshot knows which comma belongs to an artist's own name
+        lead_artists = {t.fingerprint: t.lead_artist for t in load_latest_snapshot() or []}
+        for t in tracks:
+            t.lead_artist = lead_artists.get(t.fingerprint, "")
     else:
         snapshot_tracks = load_latest_snapshot()
         if not snapshot_tracks:
@@ -1100,34 +1205,47 @@ def cmd_lastfm(args: argparse.Namespace) -> None:
         return
 
     if args.dry_run:
-        unique_artists = len({t.artist.split(",")[0].strip() for t in needs_artist_tags if t.artist})
+        unique_artists = len({t.first_artist for t in needs_artist_tags})
         print(f"[DRY RUN] Would fetch Last.fm track data for {len(needs_track_data)} tracks")
         print(f"[DRY RUN] Would fetch Last.fm artist tags for {unique_artists} unique artists")
         return
 
-    if needs_track_data:
-        print("\nFetching Last.fm track data (playcount, listeners, track tags)...")
-        backfill_lastfm_data(lastfm_key, tracks, ignore_attempted=retry_missing)
+    stopped = False
+    try:
+        if needs_track_data:
+            print("\nFetching Last.fm track data (playcount, listeners, track tags)...")
+            backfill_lastfm_data(lastfm_key, tracks, ignore_attempted=retry_missing)
 
-    if needs_artist_tags:
-        print("\nFetching Last.fm artist tags (denser genre coverage)...")
-        backfill_lastfm_artist_tags(lastfm_key, tracks, ignore_attempted=retry_missing)
+        if needs_artist_tags:
+            print("\nFetching Last.fm artist tags (denser genre coverage)...")
+            backfill_lastfm_artist_tags(lastfm_key, tracks, ignore_attempted=retry_missing)
+    except KeyboardInterrupt:
+        stopped = True
+        print("\n\nStopped. Last.fm's answers so far are kept; run lastfm again to continue.")
+
+    # A lookup that failed leaves its row unflagged, so it is still a candidate
+    unanswered = len(lastfm_track_candidates(tracks)) + len(lastfm_artist_tag_candidates(tracks))
+    if not stopped and unanswered == len(needs_track_data) + len(needs_artist_tags):
+        print("\nError: Last.fm gave no answer to any lookup (details are in the log). "
+              "Nothing was changed; run lastfm again later.")
+        sys.exit(1)
 
     print("\nClassifying genre and mood from tag pool...")
     classify_all_tracks(tracks)
 
-    write_enriched_csv(tracks)
-    print(f"Enriched CSV updated: {ENRICHED_CSV}")
+    _update_enriched_csv(tracks, "lastfm")
 
     track_enriched = sum(1 for t in tracks if t.lastfm_playcount)
     artist_enriched = sum(1 for t in tracks if t.artist_tags)
     genre_classified = sum(1 for t in tracks if t.primary_genre)
     mood_classified = sum(1 for t in tracks if t.mood)
-    print("\nLast.fm enrichment complete:")
+    print("\nLast.fm enrichment so far:" if unanswered else "\nLast.fm enrichment complete:")
     print(f"  Track data:    {track_enriched}/{len(tracks)} ({100*track_enriched/len(tracks):.1f}%)")
     print(f"  Artist tags:   {artist_enriched}/{len(tracks)} ({100*artist_enriched/len(tracks):.1f}%)")
     print(f"  primary_genre: {genre_classified}/{len(tracks)} ({100*genre_classified/len(tracks):.1f}%)")
     print(f"  mood:          {mood_classified}/{len(tracks)} ({100*mood_classified/len(tracks):.1f}%)")
+    if unanswered:
+        print(f"  {unanswered} row(s) got no answer; the next lastfm or sync run asks again.")
 
 
 def cmd_classify(args: argparse.Namespace) -> None:
@@ -1146,6 +1264,9 @@ def cmd_classify(args: argparse.Namespace) -> None:
 
     tracks = read_enriched_csv()
     print(f"Loaded {len(tracks)} tracks from enriched CSV")
+    if not tracks:
+        print("There are no tracks to classify.")
+        return
 
     # Force re-classification by clearing the existing values first
     if getattr(args, "force", False):
@@ -1162,8 +1283,7 @@ def cmd_classify(args: argparse.Namespace) -> None:
         print(f"[DRY RUN] Would classify {genre_n} primary_genre and {mood_n} mood values")
         return
 
-    write_enriched_csv(tracks)
-    print(f"Enriched CSV updated: {ENRICHED_CSV}")
+    _update_enriched_csv(tracks, "classify")
 
     genre_n = sum(1 for t in tracks if t.primary_genre)
     mood_n = sum(1 for t in tracks if t.mood)
@@ -1297,7 +1417,8 @@ def _repush(sp: object, config: dict[str, str], args: argparse.Namespace,
         added = add_tracks_to_playlist(sp, playlist_id, to_add)
         print(f"\nDone! Added {added}/{len(to_add)} tracks to the Spotify playlist.")
         if added < len(to_add):
-            print(f"  ({len(to_add) - added} failed — check the log for details, then run repush again.)")
+            print(f"  ({len(to_add) - added} failed - check the log for details, "
+                  "then run repush again.)")
     if wipe_failed:
         print(f"Error: {wipe_failed} track(s) could not be removed, so duplicates may remain. "
               "Run 'repush --replace' again later.")
@@ -1346,6 +1467,8 @@ def cmd_export_yt(args: argparse.Namespace) -> None:
         if args.dry_run:
             print("[DRY RUN] Would export Liked Songs and every playlist in your library")
             return
+        if args.output:
+            print("Note: --output is ignored with --all; each playlist gets its own file.")
         print("Exporting Liked Songs and every playlist in your library...")
         folder, written, failed = yt_transfer.export_library(auth_file)
         print(f"\nExported {written} playlist(s) to {folder}")
@@ -1376,6 +1499,14 @@ def cmd_export_yt(args: argparse.Namespace) -> None:
     print(f"  {csv_path}")
 
 
+def _print_video_links(video_ids: list[str]) -> None:
+    """List videos an import could not add, so they can be checked in the browser."""
+    for video_id in video_ids[:20]:
+        print(f"  https://music.youtube.com/watch?v={video_id}")
+    if len(video_ids) > 20:
+        print(f"  ... and {len(video_ids) - 20} more")
+
+
 def cmd_import_yt(args: argparse.Namespace) -> None:
     """Copy tracks from an export file or a YT Music playlist into a YT Music playlist."""
     from playlist_sync import yt_transfer
@@ -1404,8 +1535,14 @@ def cmd_import_yt(args: argparse.Namespace) -> None:
             new_name=getattr(args, "new_name", None) or title,
             privacy=getattr(args, "privacy", "private"), dry_run=args.dry_run,
         )
+    except YTMusicUnavailable:
+        raise  # dispatch explains it
     except (yt_transfer.TransferError, LikedSongsAuthError, RuntimeError) as e:
         print(f"Error: {e}")
+        refused = getattr(e, "failed", [])
+        if refused:
+            print(f"Not added ({len(refused)}):")
+            _print_video_links(refused)
         sys.exit(1)
 
     prefix = "[DRY RUN] Would add" if args.dry_run else "Added"
@@ -1417,8 +1554,7 @@ def cmd_import_yt(args: argparse.Namespace) -> None:
     failed = summary["failed"]
     if failed:
         print(f"{len(failed)} track(s) could not be added (unavailable in your region or removed):")
-        for video_id in failed[:20]:
-            print(f"  https://music.youtube.com/watch?v={video_id}")
+        _print_video_links(failed)
         sys.exit(1)
 
 
@@ -1426,7 +1562,7 @@ def cmd_sync_likes(args: argparse.Namespace) -> None:
     """Mirror YT Music liked songs into the user's Spotify Liked Songs library.
 
     Uses the same 3-pass matcher as the playlist sync but operates on YT
-    Music's implicit "LM" playlist and Spotify's `/me/tracks` endpoint
+    Music's implicit "LM" playlist and Spotify's `/me/library` endpoint
     (saved tracks). Maintains a separate snapshot under
     `data/snapshots/likes/` so likes-diff state never collides with
     playlist-diff state.
@@ -1487,6 +1623,7 @@ def cmd_sync_likes(args: argparse.Namespace) -> None:
     likes_existing = read_enriched_csv(LIKES_ENRICHED_CSV)
     likes_map: dict[str, Track] = {t.fingerprint: t for t in likes_existing}
     main_existing = read_enriched_csv()
+    playlist_rows = {t.fingerprint: t for t in main_existing if t.has_spotify_match}
     fingerprint_to_uri: dict[str, str] = {}
     for t in likes_existing + main_existing:
         if t.has_spotify_match:
@@ -1510,9 +1647,8 @@ def cmd_sync_likes(args: argparse.Namespace) -> None:
     recovered = [t for t in current if t.fingerprint not in added_fps
                  and t.fingerprint not in likes_map]
     for t in recovered:
-        if t.fingerprint in fingerprint_to_uri:
-            t.spotify_uri = fingerprint_to_uri[t.fingerprint]
-            t.match_method, t.match_confidence = "reused_from_playlist", 1.0
+        if t.fingerprint in playlist_rows:
+            reuse_playlist_match(t, playlist_rows[t.fingerprint])
         likes_map[t.fingerprint] = t
     # Nothing records whether 0.7 saved them, so the ones with a known URI are
     # saved once (saving a saved track changes nothing)
@@ -1542,6 +1678,9 @@ def cmd_sync_likes(args: argparse.Namespace) -> None:
         """Write likes_enriched.csv, likes_unmatched.csv and the snapshot (not for a dry run)."""
         if args.dry_run:
             return
+        for t in matched_likes:
+            if t.fingerprint not in not_done:
+                mark_synced(t)
         for t in matched_likes + unmatched_likes + skipped:
             likes_map[t.fingerprint] = t
         # The CSV is cumulative: one row per current like (plus held-back and
@@ -1552,7 +1691,8 @@ def cmd_sync_likes(args: argparse.Namespace) -> None:
         written = True
         if all_likes or LIKES_ENRICHED_CSV.exists():
             written = write_enriched_csv(all_likes, path=LIKES_ENRICHED_CSV)
-            print(f"Likes enriched CSV updated: {LIKES_ENRICHED_CSV}")
+            if written:
+                print(f"Likes enriched CSV updated: {LIKES_ENRICHED_CSV}")
         still_unmatched = [t for t in all_likes if not t.has_spotify_match and not t.skip_reason]
         if still_unmatched:
             write_unmatched_csv(still_unmatched, path=LIKES_UNMATCHED_CSV)
@@ -1588,12 +1728,15 @@ def cmd_sync_likes(args: argparse.Namespace) -> None:
     needs_search: list[Track] = []
     reused = 0
     for track in diff.added + pending + recovered_to_save:
-        uri = fingerprint_to_uri.get(track.fingerprint, "")
-        if uri:
-            track.spotify_uri = uri
-            track.match_method = "reused_from_playlist"
-            track.match_confidence = 1.0
-            matched_likes.append(track)
+        row = likes_map.get(track.fingerprint)
+        if row is not None and row.has_spotify_match:
+            # Matched before, its save did not happen: that row holds the real
+            # method, confidence and ISRC, so it is saved again as it is
+            matched_likes.append(row)
+            reused += 1
+        elif track.fingerprint in playlist_rows:
+            matched_likes.append(
+                reuse_playlist_match(track, playlist_rows[track.fingerprint]))
             reused += 1
         else:
             needs_search.append(track)
@@ -1635,20 +1778,22 @@ def cmd_sync_likes(args: argparse.Namespace) -> None:
             track.match_attempted = True
             if result.matched:
                 matched_likes.append(apply_match_to_track(track, result))
+                # Matched is not saved yet: persist() stamps the ones Spotify took
+                track.first_synced = track.last_synced = ""
             else:
                 unmatched_likes.append(track)
         # Added likes left unsearched stay out of the snapshot: the next run
         # sees them as added again
         not_done |= {t.fingerprint for t in searchable
                      if not t.match_attempted and t.fingerprint in added_fps}
+        kept = "dry run, nothing was saved" if args.dry_run else "the matches so far are kept"
         if isinstance(stopped, RateLimitError):
-            print(f"\nRate limited by Spotify. Wait ~{stopped.retry_after / 3600:.1f}h and re-run; "
-                  "the matches so far are kept.")
+            print(f"\nRate limited by Spotify ({kept}). "
+                  f"Wait ~{stopped.retry_after / 3600:.1f}h and re-run.")
         elif isinstance(stopped, SearchUnavailable):
-            print(f"\nSpotify is not answering searches ({stopped}). The matches so far are "
-                  "kept; re-run later.")
+            print(f"\nSpotify is not answering searches: {stopped} ({kept}). Re-run later.")
         elif stopped is not None:
-            print("\nStopped. The matches so far are kept; re-run any time to continue.")
+            print(f"\nStopped ({kept}). Re-run any time to continue.")
 
     # Steps 6-7: save new likes, unsave un-likes. After a rate limit or a
     # Spotify outage every call would fail, so nothing is written to Spotify;
@@ -1806,9 +1951,10 @@ def cmd_status(args: argparse.Namespace) -> None:
 
     # Unmatched
     if UNMATCHED_CSV.exists():
-        import pandas as pd
-        df = pd.read_csv(UNMATCHED_CSV, encoding="utf-8-sig")
-        print(f"Unmatched:    {len(df)} tracks")
+        try:
+            print(f"Unmatched:    {len(read_source_csv(UNMATCHED_CSV))} tracks")
+        except CsvFormatError as e:  # saved again by a spreadsheet
+            print(f"Unmatched:    cannot read it ({e})")
 
     # Snapshots
     snapshots = sorted(SNAPSHOTS_DIR.glob("snapshot_*.json"))
@@ -1819,6 +1965,13 @@ def cmd_status(args: argparse.Namespace) -> None:
 
 
 # ── CLI parser ──────────────────────────────────────────────────────
+
+def _track_limit(text: str) -> int:
+    """argparse type of --limit; a negative number used to skip the last tracks instead."""
+    if not text.isdigit():
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number of tracks (0 = no limit)")
+    return int(text)
+
 
 def build_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser."""
@@ -1859,8 +2012,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Sync from CSV instead of YT Music API",
     )
     p_sync.add_argument(
-        "--limit", type=int, default=None, metavar="N",
-        help="Max new tracks to match per run (use to stay within Spotify's daily API quota)",
+        "--limit", type=_track_limit, default=None, metavar="N",
+        help="Max new tracks to match per run, to stay within Spotify's daily API quota "
+             "(0 = no limit)",
     )
     p_sync.add_argument(
         "--retry-unmatched", action="store_true",
@@ -1972,6 +2126,26 @@ def dispatch(args: argparse.Namespace) -> None:
                   f"{settings.SPOTIFY_TOKEN_CACHE}, then run the command again and approve "
                   "the login in the browser.")
             sys.exit(1)
+        except YTMusicUnavailable as e:
+            logger.debug("YT Music error in %s: %s", args.command, e)
+            print(f"Error: {e}.")
+            print("Try again later. If it keeps failing, the login has probably expired, or the "
+                  "playlist is private or gone.")
+            print(f"Log in to YT Music again with: {cli_command()} setup-ytmusic")
+            sys.exit(1)
+        except requests.exceptions.RequestException as e:
+            logger.debug("Connection error in %s", args.command, exc_info=True)
+            print(f"Error: could not reach Spotify ({e}). Try again later.")
+            sys.exit(1)
+        except OSError as e:
+            # A full disk, no permission, a folder where a file should be
+            logger.debug("%s failed", args.command, exc_info=True)
+            print(f"Error: {e}")
+            sys.exit(1)
+        except Exception:
+            # A bug: the console shows the traceback, an unattended run needs it in the log
+            logger.debug("%s failed", args.command, exc_info=True)
+            raise
 
 
 def main() -> None:
@@ -1996,4 +2170,8 @@ def main() -> None:
         from playlist_sync.menu import interactive_menu
         interactive_menu()
     else:
-        dispatch(args)
+        try:
+            dispatch(args)
+        except KeyboardInterrupt:
+            print("\nStopped.")
+            sys.exit(130)

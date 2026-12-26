@@ -138,7 +138,7 @@ def test_playlist_write_raises_on_a_long_ban(server: FakeSpotifyServer) -> None:
 # -- #17: server trouble in the metadata and genre lookups ----------------------
 
 class FailingLookups:
-    """A spotipy client whose /tracks and /artists answer like a Spotify outage."""
+    """A spotipy client whose lookup endpoints all answer with the same error."""
 
     def __init__(self, error: spotipy.SpotifyException) -> None:
         self.error, self.calls = error, 0
@@ -147,7 +147,7 @@ class FailingLookups:
         self.calls += 1
         raise self.error
 
-    artists = tracks
+    artists = audio_features = tracks
 
 
 MAX_RETRIES = spotipy.SpotifyException(429, -1, "Max Retries", headers=None)
@@ -185,6 +185,106 @@ def test_a_403_lockout_is_still_recorded_as_attempted(monkeypatch: pytest.Monkey
     rows = [Track(title="A", artist="B", spotify_uri="spotify:track:id1")]
     enricher.backfill_track_metadata(FailingLookups(spotipy.SpotifyException(403, -1, "no")), rows)
     assert rows[0].spotify_metadata_attempted
+
+
+# -- audio features: one request per track ----------------------------------------
+
+class AudioFeatures:
+    """Answers audio_features(); the errors in `script` come first, one per request."""
+
+    def __init__(self, *script: spotipy.SpotifyException) -> None:
+        self.script, self.asked = list(script), []
+
+    def audio_features(self, ids: list[str]) -> list[dict]:
+        self.asked += ids
+        if self.script:
+            raise self.script.pop(0)
+        return [{"id": ids[0], "tempo": 120.0, "mode": 1}]
+
+
+@pytest.mark.parametrize("error", [MAX_RETRIES, spotipy.SpotifyException(502, -1, "bad gateway")])
+def test_outage_stops_the_audio_features_at_once(error, monkeypatch: pytest.MonkeyPatch) -> None:
+    from playlist_sync import enricher
+    from playlist_sync.models import Track
+
+    monkeypatch.setattr(sc.time, "sleep", lambda s: None)
+    rows = [Track(title="A", artist="B", spotify_uri=f"spotify:track:id{n}") for n in range(120)]
+    sp = FailingLookups(error)
+    enricher.enrich_with_audio_features(sp, rows)
+    assert sp.calls == 1
+    assert not any(t.audio_features_fetched for t in rows)  # asked again by the next run
+
+
+def test_long_ban_during_audio_features_stops_the_backfill(monkeypatch) -> None:
+    monkeypatch.setattr(sc.time, "sleep", lambda s: None)
+    sp = FailingLookups(spotipy.SpotifyException(429, -1, "banned",
+                                                 headers={"Retry-After": "7200"}))
+    with pytest.raises(sc.RateLimitError):
+        sc.get_audio_features_batch(sp, ["a", "b", "c"])
+    assert sp.calls == 1
+
+
+@pytest.mark.parametrize("stop", [
+    spotipy.SpotifyException(429, -1, "banned", headers={"Retry-After": "7200"}),
+    requests.exceptions.ConnectionError("reset"), KeyboardInterrupt(),
+], ids=["long-ban", "no-network", "ctrl-c"])
+def test_audio_features_fetched_before_a_stop_are_kept(monkeypatch, stop) -> None:
+    from playlist_sync import enricher
+    from playlist_sync.models import Track
+
+    class StopsAfterTen(AudioFeatures):
+        def audio_features(self, ids: list[str]) -> list[dict]:
+            if len(self.asked) == 10:
+                raise stop
+            return super().audio_features(ids)
+
+    monkeypatch.setattr(sc.time, "sleep", lambda s: None)
+    rows = [Track(title="A", artist="B", spotify_uri=f"spotify:track:id{n}") for n in range(20)]
+    with pytest.raises((sc.RateLimitError, requests.exceptions.ConnectionError,
+                        KeyboardInterrupt)):
+        enricher.enrich_with_audio_features(StopsAfterTen(), rows)
+    assert [t.tempo for t in rows] == [120.0] * 10 + [0.0] * 10
+    assert [t.audio_features_fetched for t in rows] == [True] * 10 + [False] * 10
+
+
+def test_short_429_during_audio_features_is_waited_out(monkeypatch) -> None:
+    slept: list[float] = []
+    monkeypatch.setattr(sc, "SEARCH_DELAY_SEC", 0)
+    monkeypatch.setattr(sc.time, "sleep", slept.append)
+    sp = AudioFeatures(spotipy.SpotifyException(429, -1, "slow down",
+                                                headers={"Retry-After": "2"}))
+    assert sorted(sc.get_audio_features_batch(sp, ["a", "b"])) == ["a", "b"]
+    assert sp.asked == ["a", "a", "b"] and [s for s in slept if s] == [3]
+
+
+def test_audio_features_403_lockout_is_recorded_without_values(monkeypatch) -> None:
+    from playlist_sync import enricher
+    from playlist_sync.models import Track
+
+    monkeypatch.setattr(sc.time, "sleep", lambda s: None)
+    rows = [Track(title="A", artist="B", spotify_uri=f"spotify:track:id{n}") for n in range(5)]
+    sp = FailingLookups(spotipy.SpotifyException(403, -1, "forbidden"))
+    enricher.enrich_with_audio_features(sp, rows)
+    assert sp.calls == 3 and all(t.audio_features_fetched for t in rows)
+    assert {t.to_csv_row()["tempo"] for t in rows} == {""}
+
+
+def test_two_rows_of_one_spotify_track_both_get_its_data(monkeypatch) -> None:
+    from playlist_sync import enricher
+    from playlist_sync.models import Track
+
+    class Spotify(AudioFeatures):
+        def tracks(self, ids: list[str]) -> dict:
+            return {"tracks": [{"id": i, "duration_ms": 201000, "popularity": 50,
+                                "external_ids": {"isrc": "USABC1234567"}} for i in ids]}
+
+    monkeypatch.setattr(sc.time, "sleep", lambda s: None)
+    # A song and its music video on YT Music, one track on Spotify
+    rows = [Track(title=title, artist="B", spotify_uri="spotify:track:same")
+            for title in ("A", "A (video)")]
+    enricher.backfill_track_metadata(Spotify(), rows)
+    enricher.enrich_with_audio_features(Spotify(), rows)
+    assert [(t.isrc, t.popularity, t.tempo) for t in rows] == [("USABC1234567", 50, 120.0)] * 2
 
 
 # -- #19 / G3: token refresh, Liked Songs writes ---------------------------------

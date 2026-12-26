@@ -2,7 +2,7 @@
 Track data models for Playlist Sync.
 Author: David
 Date: 2026-03-22
-Version: 0.1.0
+Version: see playlist_sync/__init__.py
 """
 
 from __future__ import annotations
@@ -132,9 +132,24 @@ class Track:
     first_synced: str = ""
     last_synced: str = ""
 
+    # Not a CSV column: the first artist as YT Music lists it, set only when that
+    # one name has a comma ("Earth, Wind & Fire"), which `artist` cannot show
+    lead_artist: str = ""
+
+    @property
+    def first_artist(self) -> str:
+        """The name Last.fm is asked for: the first of the comma-joined artists."""
+        return self.lead_artist or self.artist.split(",")[0].strip()
+
     @property
     def has_spotify_match(self) -> bool:
         return bool(self.spotify_uri)
+
+    @property
+    def has_audio_features(self) -> bool:
+        """True when Spotify returned values; audio_features_fetched alone means "asked"."""
+        return self.audio_features_fetched and (
+            self.mode >= 0 or self.time_signature > 0 or self.tempo > 0)
 
     @property
     def fingerprint(self) -> str:
@@ -145,6 +160,7 @@ class Track:
 
     def to_csv_row(self) -> dict[str, str]:
         """Serialize to a flat dict for CSV output."""
+        measured = self.has_audio_features
         return {
             "title": self.title,
             "artist": self.artist,
@@ -162,18 +178,18 @@ class Track:
             "isrc_enriched": self.isrc if self.isrc else "",
             "explicit": str(self.explicit).lower() if self.has_spotify_match else "",
             "album_release_date": self.album_release_date,
-            "danceability": f"{self.danceability:.4f}" if self.audio_features_fetched else "",
-            "energy": f"{self.energy:.4f}" if self.audio_features_fetched else "",
-            "valence": f"{self.valence:.4f}" if self.audio_features_fetched else "",
-            "tempo": f"{self.tempo:.1f}" if self.audio_features_fetched else "",
-            "key": str(self.key) if self.audio_features_fetched and self.key >= 0 else "",
-            "mode": str(self.mode) if self.audio_features_fetched and self.mode >= 0 else "",
-            "loudness": f"{self.loudness:.2f}" if self.audio_features_fetched else "",
-            "speechiness": f"{self.speechiness:.4f}" if self.audio_features_fetched else "",
-            "acousticness": f"{self.acousticness:.4f}" if self.audio_features_fetched else "",
-            "instrumentalness": f"{self.instrumentalness:.4f}" if self.audio_features_fetched else "",
-            "liveness": f"{self.liveness:.4f}" if self.audio_features_fetched else "",
-            "time_signature": str(self.time_signature) if self.audio_features_fetched else "",
+            "danceability": f"{self.danceability:.4f}" if measured else "",
+            "energy": f"{self.energy:.4f}" if measured else "",
+            "valence": f"{self.valence:.4f}" if measured else "",
+            "tempo": f"{self.tempo:.1f}" if measured else "",
+            "key": str(self.key) if measured and self.key >= 0 else "",
+            "mode": str(self.mode) if measured and self.mode >= 0 else "",
+            "loudness": f"{self.loudness:.2f}" if measured else "",
+            "speechiness": f"{self.speechiness:.4f}" if measured else "",
+            "acousticness": f"{self.acousticness:.4f}" if measured else "",
+            "instrumentalness": f"{self.instrumentalness:.4f}" if measured else "",
+            "liveness": f"{self.liveness:.4f}" if measured else "",
+            "time_signature": str(self.time_signature) if measured else "",
             "audio_features_fetched": "true" if self.audio_features_fetched else "",
             "popularity": str(self.popularity) if self.popularity else "",
             "artist_genres": self.artist_genres,

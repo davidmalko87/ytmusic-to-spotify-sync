@@ -11,6 +11,7 @@ catch the same mistakes earlier, on every matrix leg, without building anything.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -50,6 +51,15 @@ def test_setuptools_resolves_the_configured_version(pyproject: dict[str, Any]) -
     expand = pytest.importorskip("setuptools.config.expand")
     attr = pyproject["tool"]["setuptools"]["dynamic"]["version"]["attr"]
     assert expand.read_attr(attr, {}, str(ROOT)) == playlist_sync.__version__
+
+
+def test_module_headers_point_to_the_version_instead_of_repeating_it() -> None:
+    # Copied numbers had drifted to four different versions for one release
+    modules = [p for p in (ROOT / "playlist_sync").glob("*.py") if p.name != "__init__.py"]
+    for path in [*modules, ROOT / "playlist_sync.py"]:
+        text = path.read_text(encoding="utf-8")
+        assert re.findall(r"^Version: (.*)$", text, re.MULTILINE) == [
+            "see playlist_sync/__init__.py"], path.name
 
 
 # -- ME-M-7: SPDX license string needs setuptools >= 77 -----------------------
@@ -123,11 +133,12 @@ def test_sdist_ships_the_package_without_the_test_suite(tmp_path: Path) -> None:
         pytest.skip("the SPDX license field needs setuptools >= 77")
     import tarfile
 
-    # Build from a copy: setuptools writes an egg-info folder next to pyproject.toml
+    # Build from a copy: setuptools writes an egg-info folder next to pyproject.toml.
+    # Without the developer's environment (hundreds of MB), settings and logs
     source = tmp_path / "src"
     shutil.copytree(ROOT, source, ignore=shutil.ignore_patterns(
-        ".git", "data", "dist", "build", "*.egg-info", "__pycache__", ".*_cache", ".env",
-        "browser.json"))
+        ".git", ".venv", "venv", "data", "dist", "build", "*.egg-info", "__pycache__",
+        ".*_cache", ".cache", ".env", "browser.json*", "oauth.json", "*.log*"))
     out = tmp_path / "dist"
     result = subprocess.run(
         [sys.executable, "-c",

@@ -44,7 +44,8 @@ This project follows [semver](https://semver.org/): `MAJOR.MINOR.PATCH`.
 | `CHANGELOG.md` | Add a new `## [X.Y.Z] - YYYY-MM-DD` section describing the change |
 
 `playlist_sync/__init__.py` is the **single source of truth** for the version: `pyproject.toml`
-reads it at build time (`dynamic = ["version"]`). Do not hardcode the version anywhere else.
+reads it at build time (`dynamic = ["version"]`), and the module headers point to it
+(`Version: see playlist_sync/__init__.py`). Do not hardcode the version anywhere else.
 
 PRs that change behaviour without bumping the version and updating the changelog will be asked to do so before merging.
 

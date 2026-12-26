@@ -9,6 +9,7 @@ README.md is also the PyPI long description, so its links must work on pypi.org 
 
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
@@ -129,6 +130,27 @@ def test_live_api_tracks_skip_the_isrc_pass(
     assert sp.queries and not any(q.startswith("isrc:") for q in sp.queries)
 
 
+@pytest.mark.parametrize("fetch", ["fetch_playlist_tracks", "fetch_liked_tracks"])
+def test_texts_ytmusicapi_leaves_empty_are_empty_strings(
+    monkeypatch: pytest.MonkeyPatch, fetch: str,
+) -> None:
+    # parse_playlist_item returns None for a text it does not find
+    item = YT_ITEM | {"videoId": None, "title": None, "artists": [{"name": None, "id": None}],
+                      "album": {"name": None, "id": None}}
+
+    class Client:
+        def get_playlist(self, playlist_id: str, limit: int | None = None) -> dict:
+            return {"tracks": [item]}
+
+        def get_liked_songs(self, limit: int | None = None) -> dict:
+            return {"tracks": [item]}
+
+    monkeypatch.setattr(ytmusic_client, "get_ytmusic_client", lambda auth: Client())
+    args = ("browser.json",) if fetch == "fetch_liked_tracks" else ("browser.json", "PL1")
+    (track,) = getattr(ytmusic_client, fetch)(*args)
+    assert (track.title, track.artist, track.album) == ("", "", "")
+
+
 def test_csv_export_with_isrc_column_runs_the_isrc_pass_first(
     home: Path, no_search_delay: None,
 ) -> None:
@@ -139,6 +161,28 @@ def test_csv_export_with_isrc_column_runs_the_isrc_pass_first(
     sp = RecordingSpotify()
     matcher.match_track(sp, track)  # type: ignore[arg-type]
     assert sp.queries[0] == "isrc:USRC17607839"
+
+
+# -- "ASCII-only console output" (README, Contributing) -------------------------
+
+def _printable_literals(tree: ast.Module) -> list[ast.Constant]:
+    """String literals the program can show: no docstrings, no regular expressions."""
+    hidden = {id(node.body[0].value) for node in ast.walk(tree)
+              if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef))
+              and node.body and isinstance(node.body[0], ast.Expr)}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "re.compile":
+            hidden |= {id(part) for part in ast.walk(node)}
+    return [node for node in ast.walk(tree) if isinstance(node, ast.Constant)
+            and isinstance(node.value, str) and id(node) not in hidden]
+
+
+def test_messages_are_ascii_in_every_module() -> None:
+    modules = [*(ROOT / "playlist_sync").glob("*.py"), ROOT / "playlist_sync.py"]
+    found = [f"{path.name}:{node.lineno}" for path in modules
+             for node in _printable_literals(ast.parse(path.read_text(encoding="utf-8")))
+             if not node.value.isascii()]
+    assert len(modules) > 10 and found == []
 
 
 def test_readme_says_the_isrc_pass_needs_a_csv_isrc_column() -> None:

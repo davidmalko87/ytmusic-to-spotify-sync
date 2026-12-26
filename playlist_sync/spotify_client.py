@@ -2,7 +2,7 @@
 Spotify API wrapper: search, playlist operations, batching.
 Author: David
 Date: 2026-03-22
-Version: 0.1.0
+Version: see playlist_sync/__init__.py
 """
 
 from __future__ import annotations
@@ -290,19 +290,21 @@ def _is_server_failure(e: spotipy.SpotifyException) -> bool:
 
 
 def _lookup_in_batches(
-    call, ids: list[str], key: str, desc: str, failed: set[str] | None,
+    call, ids: list[str], key: str, desc: str, failed: set[str] | None, size: int = 50,
+    results: dict[str, dict] | None = None,
 ) -> dict[str, dict]:
-    """Fetch objects for ids 50 at a time; {id: object} for every one Spotify returned.
+    """Fetch objects for ids, size at a time; {id: object} for every one Spotify returned.
 
     Server trouble stops the loop at once (no 61 s sleep per batch during an
     outage) and puts the ids not fetched into failed, so the caller can leave
-    them for the next run. A long rate limit raises RateLimitError.
+    them for the next run. A long rate limit raises RateLimitError. A results
+    dict passed in holds the answers so far when an exception ends the loop.
     """
-    results: dict[str, dict] = {}
+    results = {} if results is None else results
     consecutive_403s = 0
-    total_batches = math.ceil(len(ids) / 50)
-    for i in tqdm(range(0, len(ids), 50), desc=desc, unit="batch", total=total_batches):
-        batch = ids[i:i + 50]
+    total_batches = math.ceil(len(ids) / size)
+    for i in tqdm(range(0, len(ids), size), desc=desc, unit="batch", total=total_batches):
+        batch = ids[i:i + size]
         time.sleep(SEARCH_DELAY_SEC)
         for attempt in range(2):
             try:
@@ -372,41 +374,22 @@ def get_artists_batch(
 def get_audio_features_batch(
     sp: spotipy.Spotify,
     track_ids: list[str],
+    failed: set[str] | None = None,
+    features: dict[str, dict] | None = None,
 ) -> dict[str, dict]:
-    """Fetch audio features for multiple tracks. Returns {track_id: features}.
+    """Fetch audio features, one track per request. Returns {track_id: features}.
 
-    Uses the single-track endpoint since GET /audio-features (batch) was
-    removed in Feb 2026. Rate-limited to avoid 429s.
-
-    If the endpoint returns 403 (access removed for this app type), logs a
-    warning and returns an empty dict immediately rather than retrying for
-    every track.
+    Stops early like the other lookups: on a 403 lockout (Spotify removed the
+    endpoint for standard apps), and on server trouble, adding the ids not
+    fetched to failed. A long rate limit raises RateLimitError; a features dict
+    passed in holds the answers until then.
     """
-    features: dict[str, dict] = {}
-    consecutive_403s = 0
+    def one_track(batch: list[str]) -> dict[str, list[dict]]:
+        found = sp.audio_features(batch)
+        return {"audio_features": [{**found[0], "id": batch[0]}] if found and found[0] else []}
 
-    for track_id in tqdm(track_ids, desc="Audio features", unit="track"):
-        time.sleep(SEARCH_DELAY_SEC)
-        try:
-            result = sp.audio_features([track_id])
-            if result and result[0]:
-                features[track_id] = result[0]
-                logger.debug("Audio features for %s: tempo=%.1f, energy=%.2f",
-                             track_id, result[0].get("tempo", 0), result[0].get("energy", 0))
-            consecutive_403s = 0
-        except spotipy.SpotifyException as e:
-            if e.http_status == 403:
-                consecutive_403s += 1
-                if consecutive_403s >= 3:
-                    logger.warning(
-                        "Audio features endpoint returned 403 three times in a row. "
-                        "Spotify has restricted this endpoint for your app type. Skipping."
-                    )
-                    break
-            else:
-                consecutive_403s = 0
-            logger.warning("Failed to get audio features for %s: %s", track_id, e)
-
+    features = _lookup_in_batches(one_track, track_ids, "audio_features", "Audio features",
+                                  failed, size=1, results=features)
     logger.info("Fetched audio features for %d/%d tracks", len(features), len(track_ids))
     return features
 
@@ -486,9 +469,11 @@ def remove_tracks_from_playlist(
 
 # ── Saved tracks (user library / "Liked Songs") ─────────────────────
 #
-# Endpoint limit: GET/PUT/DELETE /me/tracks accept up to 50 IDs per call.
+# spotipy >= 2.26 saves and removes through PUT/DELETE /me/library, which takes
+# at most 40 URIs per call and refuses the whole batch (HTTP 400) above that.
+# Only reading still goes through GET /me/tracks, 50 per page.
 
-SPOTIFY_SAVED_TRACKS_BATCH = 50
+SPOTIFY_SAVED_TRACKS_BATCH = 40
 
 
 def get_saved_tracks(sp: spotipy.Spotify) -> list[dict]:
@@ -521,7 +506,7 @@ def add_saved_tracks(
     dry_run: bool = False,
     failed: list[str] | None = None,
 ) -> int:
-    """Add tracks to the user's Liked Songs in batches of 50; failed gets the ids not saved.
+    """Add tracks to the user's Liked Songs in batches of 40; failed gets the ids not saved.
 
     A long rate limit raises RateLimitError; network errors propagate.
     """
@@ -552,7 +537,7 @@ def remove_saved_tracks(
     dry_run: bool = False,
     failed: list[str] | None = None,
 ) -> int:
-    """Remove tracks from the user's Liked Songs in batches of 50; failed gets the ids kept.
+    """Remove tracks from the user's Liked Songs in batches of 40; failed gets the ids kept.
 
     A long rate limit raises RateLimitError; network errors propagate.
     """

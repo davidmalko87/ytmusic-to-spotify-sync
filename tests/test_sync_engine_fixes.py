@@ -279,6 +279,35 @@ def test_match_found_only_without_the_version_suffix_goes_to_review(
     assert result.matched and result.confidence < cfg.REVIEW_CONFIDENCE
 
 
+@pytest.mark.parametrize("title,name", [
+    ("Yellow (Live)", "Yellow"),
+    ("Believer (Remix)", "Believer"),
+    ("Nothing Else Matters (Part 2)", "Nothing Else Matters"),
+    ("Nothing Else Matters", "Nothing Else Matters - Live"),
+    ("Wonderwall (Acoustic Version)", "Wonderwall - Remastered"),
+    ("Symphony No. 5 - I. Allegro", "Symphony No. 5 - II. Andante"),
+])
+def test_another_version_goes_to_review_whatever_the_title_length(
+        title: str, name: str, monkeypatch) -> None:
+    track = Track(title=title, artist="Band", duration=200.0)
+    result = best(track, [cand(name, ["Band"], 203)], monkeypatch)
+    assert result.matched and result.confidence < cfg.REVIEW_CONFIDENCE
+
+
+@pytest.mark.parametrize("title,name", [
+    ("Nothing Else Matters (Live)", "Nothing Else Matters - Live"),
+    ("Nothing Else Matters (Live)", "Nothing Else Matters (Live) - Remastered 2021"),
+    ("Wonderwall (Remastered)", "Wonderwall - 2014 Remaster"),
+    ("Don't You (Forget About Me)", "Don't You (Forget About Me) - Remastered 2001"),
+    ("Band - Nothing Else Matters", "Nothing Else Matters"),  # an artist prefix, no version
+])
+def test_the_same_version_on_both_sides_is_not_sent_to_review(
+        title: str, name: str, monkeypatch) -> None:
+    track = Track(title=title, artist="Band", duration=200.0)
+    result = best(track, [cand(name, ["Band"], 201)], monkeypatch)
+    assert result.matched and result.confidence >= cfg.REVIEW_CONFIDENCE
+
+
 def test_remaster_suffix_is_not_sent_to_review(monkeypatch) -> None:
     track = Track(title="Song", artist="Band", duration=200.0)
     result = best(track, [cand("Song - 2015 Remaster", ["Band"], 201)], monkeypatch)
@@ -436,6 +465,24 @@ def test_resume_message_no_longer_suggests_deleting_the_cache(world: FakeWorld,
     assert "Resuming" in out and "delete" not in out
 
 
+# -- Ctrl+C while the matches are pushed -------------------------------------------
+
+def test_ctrl_c_during_the_push_keeps_the_rows_and_the_matches(world: FakeWorld,
+                                                                capsys) -> None:
+    world.push_error = KeyboardInterrupt()
+    try:
+        sync()
+    except KeyboardInterrupt:  # would abort the whole pytest session
+        pytest.fail("Ctrl+C escaped as a traceback")
+    assert "Stopped" in capsys.readouterr().out
+    assert len(read_enriched_csv()) == 5
+    world.push_error = None
+    searches = world.match_calls
+    sync()
+    assert world.match_calls == searches
+    assert sorted(world.playlist) == [URI(n) for n in range(1, 6)]
+
+
 # -- #7: a removal that went through although it reported a failure -------------
 
 def test_removed_track_re_added_after_a_timed_out_removal_is_pushed(world: FakeWorld,
@@ -540,3 +587,67 @@ def test_spotify_error_hint_names_the_token_file(world: FakeWorld, monkeypatch, 
     with pytest.raises(SystemExit):
         sync()
     assert str(cfg.SPOTIFY_TOKEN_CACHE) in capsys.readouterr().out
+
+
+# -- retry-unmatched continues where it stopped -----------------------------------
+
+@pytest.fixture
+def ten_unmatched(world: FakeWorld, monkeypatch) -> FakeWorld:
+    """Ten tracks the first sync could not match; searches work again afterwards."""
+    world.yt = [yt_track(n) for n in range(1, 11)]
+    with monkeypatch.context() as m:
+        m.setattr(cli, "match_track", lambda sp, t: MatchResult(source_track=t))
+        sync()
+    return world
+
+
+@pytest.mark.parametrize("stop", [RateLimitError(7200), KeyboardInterrupt()])
+def test_stopped_retry_keeps_the_matches_found_so_far(ten_unmatched: FakeWorld, stop) -> None:
+    world = ten_unmatched
+    world.fail_on_match, world.fail_with = 8, stop
+    run("retry-unmatched")  # exit 0, like a sync stopped while matching
+    assert sum(t.has_spotify_match for t in read_enriched_csv()) == 7
+    assert len(pd.read_csv(cfg.UNMATCHED_CSV)) == 3
+    assert world.playlist == []  # left to the next sync, like after a rate limit
+
+    world.fail_on_match = None
+    run("retry-unmatched")
+    assert world.match_calls == 8 + 3  # the seven are not searched again
+    sync()
+    assert sorted(world.playlist) == [URI(n) for n in range(1, 11)]
+
+
+def test_ctrl_c_during_the_push_of_a_retry_keeps_its_matches(ten_unmatched: FakeWorld) -> None:
+    ten_unmatched.push_error = KeyboardInterrupt()
+    try:
+        run("retry-unmatched")
+    except KeyboardInterrupt:  # would abort the whole pytest session
+        pytest.fail("Ctrl+C escaped as a traceback")
+    assert all(t.has_spotify_match for t in read_enriched_csv())
+    ten_unmatched.push_error = None
+    sync()
+    assert ten_unmatched.match_calls == 10 and len(ten_unmatched.playlist) == 10
+
+
+def test_one_failed_search_does_not_stop_the_retry(ten_unmatched: FakeWorld) -> None:
+    ten_unmatched.unavailable_on = {2}
+    run("retry-unmatched")
+    assert len(ten_unmatched.playlist) == 9
+    assert list(pd.read_csv(cfg.UNMATCHED_CSV)["trackId"]) == ["vid00000002"]
+
+
+def test_five_failed_searches_in_a_row_stop_the_retry(ten_unmatched: FakeWorld,
+                                                      capsys) -> None:
+    ten_unmatched.unavailable_on = set(range(3, 100))
+    run("retry-unmatched")
+    assert ten_unmatched.match_calls == 7 and "2 of 10 tracks" in capsys.readouterr().out
+    assert sum(t.has_spotify_match for t in read_enriched_csv()) == 2
+    assert len(pd.read_csv(cfg.UNMATCHED_CSV)) == 8
+
+
+def test_stopped_dry_run_retry_changes_nothing(ten_unmatched: FakeWorld) -> None:
+    before = cfg.ENRICHED_CSV.read_bytes(), cfg.UNMATCHED_CSV.read_bytes()
+    ten_unmatched.fail_on_match, ten_unmatched.fail_with = 8, RateLimitError(7200)
+    run("retry-unmatched", dry_run=True)
+    assert (cfg.ENRICHED_CSV.read_bytes(), cfg.UNMATCHED_CSV.read_bytes()) == before
+    assert not cfg.MATCH_CACHE.exists()

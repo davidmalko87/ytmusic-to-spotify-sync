@@ -139,8 +139,36 @@ def test_json_copy_carries_the_same_data_as_the_csv(home: Path) -> None:
     assert Track.from_csv_row(as_text) == Track.from_csv_row(track.to_csv_row())
 
 
+AUDIO_COLUMNS = (
+    "danceability", "energy", "valence", "tempo", "key", "mode", "loudness", "speechiness",
+    "acousticness", "instrumentalness", "liveness", "time_signature",
+)
+
+
+def test_refused_audio_features_are_empty_not_zero() -> None:
+    # A standard Spotify app gets a 403: the skip-flag is set, nothing was measured
+    track = Track(title="x", artist="y", spotify_uri="spotify:track:1",
+                  audio_features_fetched=True)
+    row, copy = track.to_csv_row(), track.to_json_dict()
+    assert {row[c] for c in AUDIO_COLUMNS} == {""} and row["audio_features_fetched"] == "true"
+    assert {copy[c] for c in AUDIO_COLUMNS} == {None} and copy["audio_features_fetched"] is True
+
+
+def test_zeros_0_8_0_wrote_for_refused_audio_features_are_cleaned() -> None:
+    zeros = {c: "0.0000" for c in AUDIO_COLUMNS} | {
+        "tempo": "0.0", "loudness": "0.00", "key": "", "mode": "", "time_signature": "0"}
+    old_row = Track(title="x", artist="y", audio_features_fetched=True).to_csv_row() | zeros
+    row = Track.from_csv_row(old_row).to_csv_row()
+    assert {row[c] for c in AUDIO_COLUMNS} == {""} and row["audio_features_fetched"] == "true"
+
+
+def test_real_audio_features_keep_their_zeros() -> None:
+    row = _rich_track().to_csv_row()
+    assert (row["instrumentalness"], row["key"]) == ("0.0000", "0")
+
+
 def test_json_copy_never_writes_nan(home: Path) -> None:
-    track = Track(title="x", artist="y", audio_features_fetched=True, loudness=math.nan)
+    track = Track(title="x", artist="y", audio_features_fetched=True, mode=1, loudness=math.nan)
     out = write_tracks_json([track], home / "copy.json")
     text = out.read_text(encoding="utf-8")
     assert "NaN" not in text and json.loads(text)["tracks"][0]["loudness"] is None
@@ -236,6 +264,13 @@ def test_import_csv_of_a_semicolon_file_keeps_titles(home: Path,
     cli.dispatch(argparse.Namespace(command="import-csv", verbose=False, dry_run=False,
                                     csv=str(export), force=False))
     assert [(t.title, t.artist) for t in read_enriched_csv()] == [("A", "B")]
+
+
+def test_classify_without_any_track_says_so(home: Path, monkeypatch: pytest.MonkeyPatch,
+                                            capsys: pytest.CaptureFixture[str]) -> None:
+    write_enriched_csv([])  # what a sync of an emptied playlist leaves behind
+    _cli("classify", monkeypatch, force=False)
+    assert "no tracks to classify" in capsys.readouterr().out
 
 
 def test_import_csv_without_artist_column_stops_before_writing(
