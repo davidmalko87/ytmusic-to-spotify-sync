@@ -6,6 +6,15 @@ This project follows [Semantic Versioning](https://semver.org/): `MAJOR.MINOR.PA
 
 ---
 
+## [0.8.2] - 2026-12-26
+
+### Fixed
+- **A CSV row with more cells than the header stops the command.** A comma without quotes in the first track (`Hello, World,Adele`) moved every column by one without a word. A repeated `sync --from-csv` then took all earlier tracks off the Spotify playlist and still said "Sync complete!". Every command that reads a CSV now names the file, the row and both numbers of cells before anything is changed. A separator too many at the end of a row counts as well. `import-yt` stops in the same way. Before, a comma without quotes left the track out, and a separator too many at the end was accepted.
+- **The exact title wins when Spotify lists a similar one first.** With unknown lengths (a CSV without a `duration` column) or lengths within 5 s, a similar title by the same artist got the same score, so `Midnight Train Home` was taken for `Midnight Train`, `The Unforgiven II` for `The Unforgiven`, or a live take for the studio track. Equal scores now go to the closer song title, then to the right version and the closer length.
+- Earlier matches are kept. To search a wrong one again, empty the `spotify_uri`, `match_attempted`, `isrc` and `isrc_enriched` cells of its row in `playlist_enriched.csv`, take its track off the Spotify playlist unless another row has the same `spotify_uri`, and sync again. If you rebuild all local data instead (`import-csv --force`), some songs can match another release of the same track, and `repush --replace` then removes the doubles.
+
+---
+
 ## [0.8.1] - 2026-12-26
 
 ### Fixed

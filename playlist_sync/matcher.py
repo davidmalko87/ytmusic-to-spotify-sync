@@ -15,6 +15,7 @@ duration guards (_guard), whatever their score.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import unicodedata
 from difflib import SequenceMatcher
@@ -183,26 +184,48 @@ def _score_candidate(track: Track, candidate: dict) -> float:
     return (title_sim * 0.45) + (artist_sim * 0.40) + (dur_match * 0.15)
 
 
+def _same_song(track: Track, candidate: dict) -> float:
+    """Similarity of the titles without what may only name a version."""
+    return _similarity(_bare_title(normalize_text(track.title)),
+                       _bare_title(normalize_text(candidate.get("name", ""))))
+
+
+def _closeness(track: Track, candidate: dict) -> tuple[float, float]:
+    """What settles equal scores: the title as written, then the known duration."""
+    sp_ms = candidate.get("duration_ms", 0) or 0
+    known = track.duration > 0 and sp_ms > 0
+    diff_sec = abs(track.duration - sp_ms / 1000.0) if known else math.inf
+    return _similarity(track.title, candidate.get("name", "")), -diff_sec
+
+
 def _best_candidate(
     track: Track, results: list[dict], dur_bonus: bool,
 ) -> tuple[dict | None, float]:
-    """The highest-scoring candidate that passes the guards, and its score."""
-    best_score = 0.0
+    """The highest-scoring candidate that passes the guards, and its score.
+
+    Spotify's order only decides between candidates that are equal in everything.
+    """
+    best_rank: tuple[float, ...] = (0.0,)
     best_candidate = None
     best_verdict = ""
     for candidate in results:
         verdict = _guard(track, candidate)
         if verdict == "reject":
             continue
-        score = _score_candidate(track, candidate)
+        uncapped = _score_candidate(track, candidate)
         if dur_bonus and duration_close(
             track.duration, candidate.get("duration_ms", 0), DURATION_TOLERANCE_SEC
         ):
-            score = min(score + 0.1, 1.0)
-        if verdict == "review":
-            score = min(score, REVIEW_CONFIDENCE - 0.01)
-        if score > best_score:
-            best_score, best_candidate, best_verdict = score, candidate, verdict
+            uncapped += 0.1
+        cap = REVIEW_CONFIDENCE - 0.01 if verdict == "review" else 1.0
+        # At the cap "The Unforgiven II" and a live take are level with "The Unforgiven".
+        # Such a tie goes to the right song first, then to the right version. The uncapped
+        # score alone would punish a long note: "Pt. 1" would beat "Pt. 2 - 2011 Remaster"
+        rank = (min(uncapped, cap), _same_song(track, candidate), verdict == "ok", uncapped,
+                *_closeness(track, candidate))
+        if rank > best_rank:
+            best_rank, best_candidate, best_verdict = rank, candidate, verdict
+    best_score = best_rank[0]
     # Another version is flagged after the ranking, so the cap never lets it (a
     # live take, say) beat the right one
     if best_verdict == "review_title":

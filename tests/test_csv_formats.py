@@ -282,3 +282,47 @@ def test_import_csv_without_artist_column_stops_before_writing(
         cli.dispatch(argparse.Namespace(command="import-csv", verbose=False, dry_run=False,
                                         csv=str(export), force=False))
     assert stop.value.code == 1 and not cfg.ENRICHED_CSV.exists()
+
+
+# -- a row with more cells than the header --------------------------------------
+
+@pytest.mark.parametrize(("content", "says"), [
+    ("title,artist\nHello, World,Adele\nB,C\n", "row 2: 3 cells, but the header has 2"),
+    ("title,artist\nB,C\nHello, World,Adele\n", "row 3: 3 cells, but the header has 2"),
+    ("title,artist\nA, B,C\nD, E, F,G\n", "row 2: 3 cells"),  # the first one, not the longest
+    ("title,artist\nA,B,\nC,D,\n", "row 2: 3 cells"),  # only a comma too many at the end
+    ("title;artist\nHello; World;Adele\n", "row 2: 3 cells, .* contains ';' needs quotes"),
+    # Counted like in a spreadsheet: a blank line is a row, a line break in a cell is not
+    ('title,artist\n"Two\nlines",B\n\nHello, World,Adele\n', "row 4: 3 cells"),
+])
+def test_row_with_more_cells_than_the_header_is_named(
+        tmp_path: Path, content: str, says: str) -> None:
+    path = tmp_path / "songs.csv"
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(CsvFormatError, match=rf"songs\.csv, {says}"):
+        read_source_csv(path)
+
+
+@pytest.mark.parametrize(("content", "tracks"), [
+    ('title,artist\n"Hello, World",Adele\n', [("Hello, World", "Adele")]),
+    ('title;artist\n"Hello; World";Adele\n', [("Hello; World", "Adele")]),
+    ('title,artist\n"Two\nlines",B\n\n  \nC\n', [("Two\nlines", "B"), ("C", "")]),
+    ("\ufeff\n  \ntitle,artist\nB,C\n", [("B", "C")]),  # blank lines above the header
+    ("title,artist,\nB,C,\nD\n", [("B", "C"), ("D", "")]),
+])
+def test_quotes_blank_lines_and_missing_cells_are_fine(
+        tmp_path: Path, content: str, tracks: list[tuple[str, str]]) -> None:
+    path = tmp_path / "songs.csv"
+    path.write_bytes(content.encode("utf-8"))
+    assert [(t.title, t.artist) for t in read_source_csv(path)] == tracks
+
+
+def test_import_csv_with_an_unquoted_comma_writes_nothing(
+    home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    src = home / "songs.csv"
+    src.write_text("title,artist\nHello, World,Adele\nB,C\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as stop:
+        _cli("import-csv", monkeypatch, csv=str(src))
+    assert stop.value.code == 1 and "songs.csv, row 2" in capsys.readouterr().out
+    assert not cfg.ENRICHED_CSV.exists() and not list(cfg.SNAPSHOTS_DIR.glob("*.json"))
