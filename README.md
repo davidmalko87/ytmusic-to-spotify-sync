@@ -589,6 +589,14 @@ See [CONTRIBUTING.md](https://github.com/davidmalko87/ytmusic-to-spotify-sync/bl
 no secrets in the repo, `ruff check .` and `pytest -q` must pass, ASCII-only console output,
 test against your own non-production playlists.
 
+## Contributors
+
+Thanks to everyone who makes this tool better with code, bug reports and ideas:
+
+- [@nFec](https://github.com/nFec): found out why Spotify refused new likes ([#29](https://github.com/davidmalko87/ytmusic-to-spotify-sync/issues/29))
+
+Found a bug or have an idea? [Open an issue](https://github.com/davidmalko87/ytmusic-to-spotify-sync/issues/new/choose).
+
 ## License
 
 [MIT](https://github.com/davidmalko87/ytmusic-to-spotify-sync/blob/master/LICENSE)
